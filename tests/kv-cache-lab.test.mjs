@@ -7,11 +7,15 @@ const require = createRequire(import.meta.url);
 const {
   BYTES_PER_GIB,
   DEFAULT_CAPACITY_GIB_VALUES,
+  UPLOAD_PRESET_ID,
   cacheBlocksForGiB,
+  computeTimeSeries,
   createCacheKey,
   estimateBytesPerToken,
   generateTrace,
+  infiniteCacheReuse,
   modelSweepKey,
+  parseUploadedTrace,
   precomputedResultFor,
   runLabComputation,
   simulatePolicy,
@@ -333,9 +337,14 @@ test("worker job returns the same sweep as direct computation", async () => {
   };
   const input = Object.assign({ type: "run", jobId: 7, cacheKey: createCacheKey(baseInput) }, baseInput);
   const direct = runLabComputation(input);
+  let progressTicks = 0;
   const workerResult = await new Promise((resolve, reject) => {
     const worker = new Worker(new URL("../assets/js/kv-cache-lab-worker.js", import.meta.url));
     worker.on("message", (message) => {
+      if (message.type === "progress") {
+        progressTicks += 1;
+        return;
+      }
       worker.terminate();
       if (message.error) reject(new Error(message.error));
       else resolve(message.result);
@@ -347,4 +356,120 @@ test("worker job returns the same sweep as direct computation", async () => {
   assert.deepEqual(workerResult.sweep, direct.sweep);
   assert.deepEqual(workerResult.trace.summary, direct.trace.summary);
   assert.equal(workerResult.jobId, 7);
+  assert.ok(progressTicks > 0, "worker should emit progress updates");
+});
+
+const MOONCAKE_JSONL = [
+  JSON.stringify({ hash_ids: [1, 2, 3], input_length: 3, output_length: 1 }),
+  "",
+  JSON.stringify({ hash_ids: [1, 2, 4], input_length: 3, output_length: 0 }),
+  "not json",
+  JSON.stringify({ input_length: 5 }),
+  JSON.stringify({ hash_ids: [1, 2, 3], input_length: 3 }),
+].join("\n");
+
+test("parseUploadedTrace builds a trace from Mooncake JSONL and skips bad lines", () => {
+  const trace = parseUploadedTrace(MOONCAKE_JSONL, { blockSize: 1 });
+  assert.equal(trace.presetId, UPLOAD_PRESET_ID);
+  assert.equal(trace.sourceKind, "hash");
+  assert.equal(trace.requests.length, 3);
+  assert.equal(trace.summary.parseErrors, 1);
+  assert.equal(trace.summary.skipped, 1);
+  // unique block ids: 1,2,3,4 -> 4
+  assert.equal(trace.summary.uniqueBlocks, 4);
+  assert.equal(trace.requests[0].inputBlocks[0].id, "upload:1");
+});
+
+test("parseUploadedTrace throws when no valid records exist", () => {
+  assert.throws(() => parseUploadedTrace("garbage\n{}\n", {}), /No valid Mooncake records/);
+});
+
+test("uploaded trace hit rate matches a hand-computed reuse", () => {
+  // block size 1; ids per request. With warmup=0 and infinite cache:
+  // r0: 1,2,3 (all miss) ; r1: 1,2,4 (1,2 hit, 4 miss) ; r2: 1,2,3 (all hit)
+  // measured tokens = 9, hits = 2 + 3 = 5 -> 5/9
+  const trace = parseUploadedTrace(MOONCAKE_JSONL, { blockSize: 1 });
+  const ceiling = infiniteCacheReuse(trace, { warmupRequests: 0 });
+  assert.equal(ceiling.totalTokens, 9);
+  assert.equal(ceiling.hitTokens, 5);
+  assert.ok(Math.abs(ceiling.hitRate - 5 / 9) < 1e-12);
+});
+
+test("sweepCapacity attaches reuseCeiling when computeCeiling is set", () => {
+  const trace = parseUploadedTrace(MOONCAKE_JSONL, { blockSize: 1 });
+  const sweep = sweepCapacity(trace, tinyModel, {
+    capacityGiBValues: [1, 8],
+    warmupFraction: 0,
+    computeCeiling: true,
+  });
+  assert.ok(Number.isFinite(sweep.reuseCeiling));
+  assert.ok(Math.abs(sweep.reuseCeiling - 5 / 9) < 1e-12);
+  // every finite-cache policy hit rate must be <= the infinite-cache ceiling
+  sweep.points.forEach((point) => {
+    Object.values(point.results).forEach((result) => {
+      assert.ok(result.hitRate <= sweep.reuseCeiling + 1e-12);
+    });
+  });
+});
+
+test("uploaded trace runs end-to-end through the worker job", () => {
+  const trace = parseUploadedTrace(MOONCAKE_JSONL, { blockSize: 1 });
+  const sweep = sweepCapacity(trace, tinyModel, { capacityGiBValues: [8], warmupFraction: 0, computeCeiling: true });
+  assert.equal(sweep.points.length, 1);
+  assert.ok(sweep.points[0].results.lru.totalTokens > 0);
+});
+
+test("parseUploadedTrace honors per-record block_size and option precedence", () => {
+  const jsonl = [
+    JSON.stringify({ hash_ids: [10, 11], input_length: 128, block_size: 64 }),
+    JSON.stringify({ hash_ids: [10, 12], input_length: 128, block_size: 64 }),
+  ].join("\n");
+  // auto-detected from the file's block_size field
+  const auto = parseUploadedTrace(jsonl, {});
+  assert.equal(auto.blockSize, 64);
+  assert.equal(auto.requests[0].inputBlocks[0].tokens, 64);
+  // explicit option overrides the file field
+  const forced = parseUploadedTrace(jsonl, { blockSize: 32 });
+  assert.equal(forced.blockSize, 32);
+  assert.equal(forced.requests[0].inputBlocks[0].tokens, 32);
+});
+
+test("computeTimeSeries buckets reuse, hit rate, and production over time", () => {
+  const trace = {
+    requests: [
+      { timestamp: 100, inputBlocks: [{ id: "A", tokens: 10 }, { id: "B", tokens: 10 }] },
+      { timestamp: 105, inputBlocks: [{ id: "A", tokens: 10 }] }, // gap 5s -> "3-10s"
+      { timestamp: 100000, inputBlocks: [{ id: "B", tokens: 10 }] }, // big gap -> "1h+"
+    ],
+  };
+  const stats = computeTimeSeries(trace);
+  assert.ok(stats, "expected stats");
+  assert.equal(stats.timeBuckets.length, 48);
+  const totalTokens = stats.timeBuckets.reduce((s, b) => s + b.totalTokens, 0);
+  const hitTokens = stats.timeBuckets.reduce((s, b) => s + b.hitTokens, 0);
+  assert.equal(totalTokens, 40);
+  assert.equal(hitTokens, 20);
+  assert.equal(stats.totals.reuseTokens, 20);
+  assert.equal(stats.totals.newTokens, 20);
+  const byLabel = Object.fromEntries(stats.reuseHistogram.map((b) => [b.label, b.tokens]));
+  assert.equal(byLabel["3-10s"], 10);
+  assert.equal(byLabel["1h+"], 10);
+  const shareSum = stats.reuseHistogram.reduce((s, b) => s + b.share, 0);
+  assert.ok(Math.abs(shareSum - 1) < 1e-9);
+});
+
+test("computeTimeSeries returns null without usable timestamps", () => {
+  assert.equal(computeTimeSeries({ requests: [{ inputBlocks: [{ id: "A", tokens: 1 }] }] }), null);
+  assert.equal(computeTimeSeries({ requests: [] }), null);
+});
+
+test("parseUploadedTrace preserves timestamps for temporal stats", () => {
+  const jsonl = [
+    JSON.stringify({ hash_ids: [1, 2], input_length: 128, block_size: 64, timestamp: 10 }),
+    JSON.stringify({ hash_ids: [1, 3], input_length: 128, block_size: 64, timestamp: 20 }),
+  ].join("\n");
+  const trace = parseUploadedTrace(jsonl, {});
+  assert.equal(trace.requests[0].timestamp, 10);
+  assert.equal(trace.requests[1].timestamp, 20);
+  assert.ok(computeTimeSeries(trace));
 });

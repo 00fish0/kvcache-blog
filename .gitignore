@@ -6,3 +6,7 @@ resources/
 public/
 jsconfig.json
 hugo_stats.json
+
+# local scratch / large trace data
+playgnd/
+scripts/__pycache__/

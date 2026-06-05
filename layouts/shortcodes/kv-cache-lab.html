@@ -28,6 +28,22 @@
         <select data-lab-input="preset" aria-labelledby="kv-lab-preset-label"></select>
       </div>
 
+      <div class="kv-lab-field">
+        <span>Or upload a trace</span>
+        <label class="kv-lab-upload-zone" data-lab-upload-zone>
+          <input class="kv-lab-upload-input" data-lab-upload-input type="file" accept=".jsonl,.json,.txt,.ndjson">
+          <span class="kv-lab-upload-hint">Drop a Mooncake-schema JSONL file here, or click to choose. Each line: <code>{"hash_ids":[…],"input_length":N}</code>. Computed locally — nothing is uploaded.</span>
+        </label>
+        <div class="kv-lab-upload-meta">
+          <label class="kv-lab-upload-blocksize">
+            <span>Block size</span>
+            <input data-lab-upload-blocksize type="number" min="1" step="1" placeholder="auto">
+          </label>
+          <button class="kv-lab-upload-clear" data-lab-upload-clear type="button">Clear</button>
+        </div>
+        <span class="kv-lab-upload-status" data-lab-upload-status></span>
+      </div>
+
       <label>
         <span>KV precision</span>
         <select data-lab-input="precision"></select>
@@ -47,11 +63,36 @@
     <div class="kv-lab-results">
       <div class="kv-lab-status" data-lab-status role="status" aria-live="polite">Calculating...</div>
 
+      <div class="kv-lab-progress" data-lab-progress hidden role="progressbar" aria-label="Analysis progress">
+        <div class="kv-lab-progress-track">
+          <div class="kv-lab-progress-fill" data-lab-progress-fill></div>
+        </div>
+        <span class="kv-lab-progress-text" data-lab-progress-text></span>
+      </div>
+
       <div class="kv-lab-metrics" data-lab-metrics></div>
 
       <div class="kv-lab-chart-panel">
         <svg class="kv-lab-chart" data-lab-chart viewBox="0 0 780 380" role="img" aria-label="KV cache hit-rate curve"></svg>
       </div>
+
+      <section class="kv-lab-timeseries" data-lab-timeseries hidden>
+        <h3 class="kv-lab-timeseries-title">Temporal statistics</h3>
+        <div class="kv-lab-timeseries-grid">
+          <figure class="kv-lab-mini">
+            <figcaption class="kv-lab-mini-caption">Hit rate over time (infinite-cache ceiling)</figcaption>
+            <svg class="kv-lab-mini-chart" data-lab-chart-hitrate viewBox="0 0 780 380" role="img" aria-label="Hit rate over time"></svg>
+          </figure>
+          <figure class="kv-lab-mini">
+            <figcaption class="kv-lab-mini-caption">KV cache generation rate</figcaption>
+            <svg class="kv-lab-mini-chart" data-lab-chart-production viewBox="0 0 780 380" role="img" aria-label="KV cache generation rate over time"></svg>
+          </figure>
+          <figure class="kv-lab-mini">
+            <figcaption class="kv-lab-mini-caption">Reuse-time histogram</figcaption>
+            <svg class="kv-lab-mini-chart" data-lab-chart-reuse viewBox="0 0 780 380" role="img" aria-label="Reuse-time histogram"></svg>
+          </figure>
+        </div>
+      </section>
 
       <p class="kv-lab-note" data-lab-output="note"></p>
       <p class="kv-lab-sources" data-lab-sources></p>
@@ -147,6 +188,96 @@
   .kv-lab-controls input:focus {
     outline: 2px solid rgba(37, 99, 235, 0.2);
     border-color: var(--lab-blue);
+  }
+
+  .kv-lab-upload-zone {
+    display: grid;
+    gap: 0.35rem;
+    cursor: pointer;
+    border: 1.5px dashed #c2d2e6;
+    border-radius: 8px;
+    background: #fff;
+    padding: 0.7rem;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .kv-lab-upload-zone[data-dragging="true"] {
+    border-color: var(--lab-blue);
+    background: var(--lab-soft);
+  }
+
+  .kv-lab-controls .kv-lab-upload-input {
+    width: 100%;
+    min-height: auto;
+    border: none;
+    padding: 0;
+    font-size: 0.82rem;
+    background: transparent;
+  }
+
+  .kv-lab-upload-hint {
+    color: var(--lab-muted);
+    font-size: 0.74rem;
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .kv-lab-upload-hint code {
+    font-size: 0.72rem;
+    word-break: break-word;
+  }
+
+  .kv-lab-upload-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-top: 0.4rem;
+  }
+
+  .kv-lab-upload-blocksize {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0;
+    color: var(--lab-muted);
+    font-size: 0.74rem;
+    font-weight: 650;
+  }
+
+  .kv-lab-controls .kv-lab-upload-blocksize input {
+    width: 5.5rem;
+    min-height: auto;
+    padding: 0.25rem 0.4rem;
+    font-size: 0.8rem;
+  }
+
+  .kv-lab-upload-status {
+    color: var(--lab-muted);
+    font-size: 0.74rem;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .kv-lab-controls .kv-lab-upload-clear {
+    width: auto;
+    min-height: auto;
+    flex: none;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #fff;
+    color: var(--lab-muted);
+    font-size: 0.74rem;
+    font-weight: 650;
+    padding: 0.25rem 0.6rem;
+    cursor: pointer;
+  }
+
+  .kv-lab-controls .kv-lab-upload-clear:hover {
+    border-color: var(--lab-blue);
+    color: var(--lab-blue);
   }
 
   .kv-lab-label-help {
@@ -269,6 +400,89 @@
   .kv-lab-shell[data-state="error"] .kv-lab-status {
     background: #fee2e2;
     color: #991b1b;
+  }
+
+  .kv-lab-progress {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin: 0.5rem 0 0.25rem;
+  }
+
+  .kv-lab-progress[hidden] {
+    display: none;
+  }
+
+  .kv-lab-timeseries[hidden] {
+    display: none;
+  }
+
+  .kv-lab-timeseries {
+    margin-top: 1rem;
+    border-top: 1px solid var(--lab-line);
+    padding-top: 0.75rem;
+  }
+
+  .kv-lab-timeseries-title {
+    margin: 0 0 0.5rem;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--lab-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .kv-lab-timeseries-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.75rem;
+  }
+
+  .kv-lab-mini {
+    margin: 0;
+    border: 1px solid var(--lab-line);
+    border-radius: 8px;
+    background: #fff;
+    overflow: hidden;
+  }
+
+  .kv-lab-mini-caption {
+    padding: 0.6rem 0.85rem 0;
+    color: var(--lab-muted);
+    font-size: 0.82rem;
+    font-weight: 650;
+  }
+
+  .kv-lab-mini-chart {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .kv-lab-progress-track {
+    flex: 1;
+    height: 6px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+  }
+
+  .kv-lab-progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--lab-blue);
+    transition: width 120ms ease;
+  }
+
+  .kv-lab-progress-text {
+    flex: none;
+    min-width: 3.2rem;
+    text-align: right;
+    color: var(--lab-muted);
+    font-size: 0.76rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
   }
 
   .kv-lab-shell[data-state="calculating"] .kv-lab-metrics,

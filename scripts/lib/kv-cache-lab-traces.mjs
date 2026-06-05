@@ -296,22 +296,9 @@ function positiveInteger(value, fallback) {
   return parsed > 0 ? parsed : fallback;
 }
 
-function blockTokens(inputLength, blockSize, index, count) {
-  if (count <= 0) return 0;
-  if (!Number.isFinite(inputLength) || inputLength <= 0) return blockSize;
-  if (!Number.isFinite(blockSize) || blockSize <= 0) return Math.max(1, Math.round(inputLength / count));
-  const remaining = inputLength - index * blockSize;
-  if (remaining <= 0) return 1;
-  return Math.max(1, Math.min(blockSize, remaining));
-}
-
-function namespacedBlocks(ids, namespace, inputLength, blockSize) {
-  const safeIds = Array.isArray(ids) ? ids : [];
-  return safeIds.map((id, index) => ({
-    id: `${namespace}:${String(id)}`,
-    tokens: blockTokens(inputLength, blockSize, index, safeIds.length),
-  }));
-}
+// Single source of truth lives in assets/js/kv-cache-lab.js so the browser
+// upload path and this offline precompute produce byte-for-byte identical traces.
+const { blockTokens, namespacedBlocks, normalizeMooncakeRecord: labNormalizeMooncakeRecord, infiniteCacheReuse: labInfiniteCacheReuse } = lab;
 
 function weightedNamespacedBlocks(groups, inputLength, blockSize) {
   const entries = [];
@@ -328,16 +315,7 @@ function weightedNamespacedBlocks(groups, inputLength, blockSize) {
 }
 
 export function normalizeMooncakeRecord(record, source = {}) {
-  const blockSize = positiveInteger(source.nativeBlockSize, 512);
-  const inputLength = positiveInteger(record.input_length, 1);
-  return {
-    id: record.id,
-    timestamp: toNumber(record.timestamp, 0),
-    inputTokens: inputLength,
-    outputTokens: Math.max(0, Math.floor(toNumber(record.output_length, 0))),
-    inputBlocks: namespacedBlocks(record.hash_ids, source.id || "mooncake", inputLength, blockSize),
-    appendBlocks: [],
-  };
+  return labNormalizeMooncakeRecord(record, source);
 }
 
 export function normalizeBailianRecord(record, source = {}) {
@@ -763,25 +741,7 @@ export function buildTrace(source, requests) {
 }
 
 export function infiniteCacheReuse(trace, options = {}) {
-  const requests = Array.isArray(trace.requests) ? trace.requests : [];
-  const warmupRequests = Math.min(requests.length, Math.max(0, Math.floor(toNumber(options.warmupRequests, requests.length * toNumber(options.warmupFraction, DEFAULT_WARMUP_FRACTION)))));
-  const cache = new Set();
-  let hitTokens = 0;
-  let totalTokens = 0;
-  requests.forEach((request, requestIndex) => {
-    const measured = requestIndex >= warmupRequests;
-    request.inputBlocks.forEach((block) => {
-      const tokens = toNumber(block.tokens, 0);
-      const hit = cache.has(block.id);
-      if (measured) {
-        totalTokens += tokens;
-        if (hit) hitTokens += tokens;
-      }
-      cache.add(block.id);
-    });
-    (request.appendBlocks || []).forEach((block) => cache.add(block.id));
-  });
-  return { warmupRequests, hitTokens, totalTokens, hitRate: totalTokens ? hitTokens / totalTokens : 0 };
+  return labInfiniteCacheReuse(trace, options);
 }
 
 class MaxHeap {

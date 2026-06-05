@@ -15,11 +15,26 @@
   const DEFAULT_SEED = 20260528;
   const DEFAULT_WARMUP_FRACTION = 0.3;
   const DEFAULT_BLOCK_SIZE = 64;
+  const UPLOAD_BLOCK_SIZE = 512;
+  const UPLOAD_PRESET_ID = "__upload__";
   const DEFAULT_REQUESTS = 4000;
   const DEFAULT_CAPACITY_GIB_VALUES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
   const INPUT_DEBOUNCE_MS = 250;
   const FALLBACK_STEP_DELAY_MS = 16;
   const MAX_CACHE_ENTRIES = 12;
+  const TIME_BUCKETS = 48;
+  const REUSE_GAP_BINS = [
+    { label: "<1s", max: 1 },
+    { label: "1-3s", max: 3 },
+    { label: "3-10s", max: 10 },
+    { label: "10-30s", max: 30 },
+    { label: "30-60s", max: 60 },
+    { label: "1-3m", max: 180 },
+    { label: "3-10m", max: 600 },
+    { label: "10-30m", max: 1800 },
+    { label: "30-60m", max: 3600 },
+    { label: "1h+", max: Infinity },
+  ];
   const POLICIES = ["fifo", "lru", "optimal"];
   const POLICY_LABELS = { fifo: "FIFO", lru: "LRU", optimal: "Optimal" };
   const POLICY_COLORS = { fifo: "#2563eb", lru: "#059669", optimal: "#d97706" };
@@ -129,6 +144,231 @@
 
   function cloneBlocks(blocks) {
     return blocks.map((block) => ({ id: block.id, tokens: block.tokens }));
+  }
+
+  // Shared trace primitives — also re-exported by scripts/lib/kv-cache-lab-traces.mjs
+  // so offline precompute and the browser/upload path stay byte-for-byte identical.
+  function blockTokens(inputLength, blockSize, index, count) {
+    if (count <= 0) return 0;
+    if (!Number.isFinite(inputLength) || inputLength <= 0) return blockSize;
+    if (!Number.isFinite(blockSize) || blockSize <= 0) return Math.max(1, Math.round(inputLength / count));
+    const remaining = inputLength - index * blockSize;
+    if (remaining <= 0) return 1;
+    return Math.max(1, Math.min(blockSize, remaining));
+  }
+
+  function namespacedBlocks(ids, namespace, inputLength, blockSize) {
+    const safeIds = Array.isArray(ids) ? ids : [];
+    return safeIds.map((id, index) => ({
+      id: `${namespace}:${String(id)}`,
+      tokens: blockTokens(inputLength, blockSize, index, safeIds.length),
+    }));
+  }
+
+  function normalizeMooncakeRecord(record, source) {
+    const src = source || {};
+    const blockSize = toPositiveInteger(src.nativeBlockSize, 512);
+    const inputLength = toPositiveInteger(record.input_length, 1);
+    return {
+      id: record.id,
+      timestamp: toNumber(record.timestamp, 0),
+      inputTokens: inputLength,
+      outputTokens: Math.max(0, Math.floor(toNumber(record.output_length, 0))),
+      inputBlocks: namespacedBlocks(record.hash_ids, src.id || "mooncake", inputLength, blockSize),
+      appendBlocks: [],
+    };
+  }
+
+  function infiniteCacheReuse(trace, options) {
+    const opts = options || {};
+    const requests = Array.isArray(trace.requests) ? trace.requests : [];
+    const warmupRequests = Math.min(
+      requests.length,
+      Math.max(0, Math.floor(toNumber(opts.warmupRequests, requests.length * toNumber(opts.warmupFraction, DEFAULT_WARMUP_FRACTION)))),
+    );
+    const cache = new Set();
+    let hitTokens = 0;
+    let totalTokens = 0;
+    requests.forEach((request, requestIndex) => {
+      const measured = requestIndex >= warmupRequests;
+      request.inputBlocks.forEach((block) => {
+        const tokens = toNumber(block.tokens, 0);
+        const hit = cache.has(block.id);
+        if (measured) {
+          totalTokens += tokens;
+          if (hit) hitTokens += tokens;
+        }
+        cache.add(block.id);
+      });
+      (request.appendBlocks || []).forEach((block) => cache.add(block.id));
+    });
+    return { warmupRequests, hitTokens, totalTokens, hitRate: totalTokens ? hitTokens / totalTokens : 0 };
+  }
+
+  // Parse uploaded JSONL (one Mooncake-schema record per line:
+  // {"hash_ids": [...], "input_length": N, "output_length": N}) into a trace
+  // that sweepCapacity()/simulatePolicy() can consume directly.
+  function parseUploadedTrace(text, options) {
+    const opts = options || {};
+    // Block size precedence: explicit option > per-file "block_size" field > default.
+    // It must match the granularity the trace was blocked at (e.g. the serving
+    // page size) so per-block token weighting from input_length is correct.
+    let blockSize = toInteger(opts.blockSize, 0);
+    const sourceId = opts.sourceId || "upload";
+    const maxRecords = toInteger(opts.maxRecords, 0);
+    const lines = String(text || "").split(/\r?\n/);
+    const requests = [];
+    const uniqueBlocks = new Set();
+    let totalInputTokens = 0;
+    let parseErrors = 0;
+    let skipped = 0;
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index].trim();
+      if (!line) continue;
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch (error) {
+        parseErrors += 1;
+        continue;
+      }
+      if (!record || !Array.isArray(record.hash_ids) || !record.hash_ids.length) {
+        skipped += 1;
+        continue;
+      }
+      if (!blockSize) blockSize = toPositiveInteger(record.block_size, UPLOAD_BLOCK_SIZE);
+      const normalized = normalizeMooncakeRecord(record, { id: sourceId, nativeBlockSize: blockSize });
+      if (!normalized.inputBlocks.length) {
+        skipped += 1;
+        continue;
+      }
+      let inputTokens = 0;
+      normalized.inputBlocks.forEach((block) => {
+        inputTokens += block.tokens;
+        uniqueBlocks.add(block.id);
+      });
+      totalInputTokens += inputTokens;
+      requests.push({
+        id: requests.length,
+        timestamp: normalized.timestamp,
+        inputTokens: normalized.inputTokens,
+        outputTokens: normalized.outputTokens,
+        inputBlocks: normalized.inputBlocks,
+        appendBlocks: normalized.appendBlocks,
+      });
+      if (maxRecords && requests.length >= maxRecords) break;
+    }
+    if (!requests.length) {
+      throw new Error(
+        'No valid Mooncake records found. Each line must be JSON with a non-empty "hash_ids" array.',
+      );
+    }
+    return {
+      presetId: UPLOAD_PRESET_ID,
+      presetLabel: opts.label || "Uploaded trace",
+      sourceKind: "hash",
+      blockSize,
+      requests,
+      summary: {
+        requests: requests.length,
+        totalInputTokens,
+        averageInputTokens: requests.length ? totalInputTokens / requests.length : 0,
+        uniqueBlocks: uniqueBlocks.size,
+        parseErrors,
+        skipped,
+      },
+    };
+  }
+
+  // Trace-level temporal statistics (independent of cache policy/capacity):
+  // walk events in timestamp order with an infinite "seen" set and bucket by
+  // wall-clock time. Per bucket we get arriving / reused / newly-created input
+  // tokens, which yields hit-rate-over-time and KV-cache production rate; the
+  // gap between consecutive uses of a block feeds a reuse-time histogram.
+  // Returns null when the trace has no usable timestamps (e.g. synthetic).
+  function computeTimeSeries(trace) {
+    const requests = Array.isArray(trace && trace.requests) ? trace.requests : [];
+    if (!requests.length) return null;
+    const order = [];
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    for (let i = 0; i < requests.length; i += 1) {
+      const t = Number(requests[i].timestamp);
+      if (!Number.isFinite(t)) continue;
+      order.push(i);
+      if (t < tMin) tMin = t;
+      if (t > tMax) tMax = t;
+    }
+    if (order.length < 2 || !(tMax > tMin)) return null;
+    order.sort((a, b) => Number(requests[a].timestamp) - Number(requests[b].timestamp));
+
+    const span = tMax - tMin;
+    const dt = span / TIME_BUCKETS;
+    const bucketTotal = new Float64Array(TIME_BUCKETS);
+    const bucketHit = new Float64Array(TIME_BUCKETS);
+    const gapTokens = new Float64Array(REUSE_GAP_BINS.length);
+    const gapCount = new Float64Array(REUSE_GAP_BINS.length);
+    const lastTs = new Map();
+    let totalTokens = 0;
+    let reuseTokens = 0;
+
+    for (let k = 0; k < order.length; k += 1) {
+      const request = requests[order[k]];
+      const t = Number(request.timestamp);
+      let bucket = Math.floor(((t - tMin) / span) * TIME_BUCKETS);
+      if (bucket >= TIME_BUCKETS) bucket = TIME_BUCKETS - 1;
+      if (bucket < 0) bucket = 0;
+      const blocks = request.inputBlocks || [];
+      for (let b = 0; b < blocks.length; b += 1) {
+        const id = blocks[b].id;
+        const tok = toNumber(blocks[b].tokens, 0);
+        bucketTotal[bucket] += tok;
+        totalTokens += tok;
+        const prev = lastTs.get(id);
+        if (prev !== undefined) {
+          bucketHit[bucket] += tok;
+          reuseTokens += tok;
+          const gap = t - prev;
+          let bin = 0;
+          while (bin < REUSE_GAP_BINS.length - 1 && gap >= REUSE_GAP_BINS[bin].max) bin += 1;
+          gapTokens[bin] += tok;
+          gapCount[bin] += 1;
+        }
+        lastTs.set(id, t);
+      }
+    }
+
+    const timeBuckets = [];
+    for (let i = 0; i < TIME_BUCKETS; i += 1) {
+      const total = bucketTotal[i];
+      const hit = bucketHit[i];
+      timeBuckets.push({
+        tStart: tMin + i * dt,
+        tEnd: tMin + (i + 1) * dt,
+        offset: i * dt,
+        totalTokens: total,
+        hitTokens: hit,
+        newTokens: total - hit,
+        hitRate: total ? hit / total : 0,
+        tokensPerSec: dt > 0 ? total / dt : 0,
+        newTokensPerSec: dt > 0 ? (total - hit) / dt : 0,
+      });
+    }
+    const reuseHistogram = REUSE_GAP_BINS.map((bin, i) => ({
+      label: bin.label,
+      tokens: gapTokens[i],
+      count: gapCount[i],
+      share: reuseTokens ? gapTokens[i] / reuseTokens : 0,
+    }));
+    return {
+      tMin,
+      tMax,
+      span,
+      bucketSeconds: dt,
+      timeBuckets,
+      reuseHistogram,
+      totals: { totalTokens, reuseTokens, newTokens: totalTokens - reuseTokens },
+    };
   }
 
   function normalizePreset(preset) {
@@ -274,139 +514,281 @@
     }));
   }
 
-  function buildFutureUseQueues(requests) {
-    const queues = new Map();
+  // Binary max-heap keyed by nextUse, used for O(log n) Belady/optimal eviction.
+  class MaxHeap {
+    constructor() {
+      this.items = [];
+    }
+    push(item) {
+      const items = this.items;
+      items.push(item);
+      let index = items.length - 1;
+      while (index > 0) {
+        const parent = (index - 1) >> 1;
+        if (items[parent].nextUse >= items[index].nextUse) break;
+        const tmp = items[parent];
+        items[parent] = items[index];
+        items[index] = tmp;
+        index = parent;
+      }
+    }
+    pop() {
+      const items = this.items;
+      if (!items.length) return null;
+      const top = items[0];
+      const last = items.pop();
+      if (items.length) {
+        items[0] = last;
+        let index = 0;
+        for (;;) {
+          const left = index * 2 + 1;
+          const right = left + 1;
+          let largest = index;
+          if (left < items.length && items[left].nextUse > items[largest].nextUse) largest = left;
+          if (right < items.length && items[right].nextUse > items[largest].nextUse) largest = right;
+          if (largest === index) break;
+          const tmp = items[largest];
+          items[largest] = items[index];
+          items[index] = tmp;
+          index = largest;
+        }
+      }
+      return top;
+    }
+  }
+
+  // Flatten a trace into a typed-array event stream once, interning block ids
+  // to integers. Input and output (append) blocks both populate the cache; only
+  // input blocks count toward hit statistics. Reused across every capacity point
+  // and policy in a sweep so the heavy O(events) work happens a single time.
+  function flattenTrace(trace) {
+    const requests = normalizeRequests(trace);
+    const idMap = new Map();
+    const eventIds = [];
+    const eventTokens = [];
+    const eventRequest = [];
+    const eventIsInput = [];
+    function pushEvent(block, requestIndex, isInput) {
+      let intId = idMap.get(block.id);
+      if (intId === undefined) {
+        intId = idMap.size;
+        idMap.set(block.id, intId);
+      }
+      eventIds.push(intId);
+      eventTokens.push(toNumber(block.tokens, 0));
+      eventRequest.push(requestIndex);
+      eventIsInput.push(isInput);
+    }
     requests.forEach((request, requestIndex) => {
-      const seen = new Set();
-      request.inputBlocks.forEach((block) => {
-        if (seen.has(block.id)) return;
-        seen.add(block.id);
-        if (!queues.has(block.id)) queues.set(block.id, []);
-        queues.get(block.id).push(requestIndex);
-      });
+      request.inputBlocks.forEach((block) => pushEvent(block, requestIndex, 1));
+      (request.appendBlocks || []).forEach((block) => pushEvent(block, requestIndex, 0));
     });
-    return queues;
+    return {
+      eventIds: Int32Array.from(eventIds),
+      eventTokens: Float64Array.from(eventTokens),
+      eventRequest: Int32Array.from(eventRequest),
+      eventIsInput: Uint8Array.from(eventIsInput),
+      requestCount: requests.length,
+      uniqueBlocks: idMap.size,
+    };
   }
 
-  function consumeCurrentUses(queues, request, requestIndex) {
-    const seen = new Set();
-    request.inputBlocks.forEach((block) => {
-      if (seen.has(block.id)) return;
-      seen.add(block.id);
-      const queue = queues.get(block.id);
-      if (queue && queue[0] === requestIndex) queue.shift();
-    });
+  function planWarmupRequests(requestCount, options) {
+    const opts = options || {};
+    const fraction = toNumber(opts.warmupFraction, DEFAULT_WARMUP_FRACTION);
+    const raw =
+      Number.isFinite(Number(opts.warmupRequests)) ? Number(opts.warmupRequests) : requestCount * fraction;
+    return clamp(toInteger(raw, 0), 0, requestCount);
   }
 
-  function totalMeasuredTokens(requests, warmupRequests) {
-    return requests
-      .slice(warmupRequests)
-      .reduce((total, request) => total + request.inputBlocks.reduce((sum, block) => sum + block.tokens, 0), 0);
+  function buildExecutionPlan(trace, options) {
+    const flat = trace && trace.__flat ? trace.__flat : flattenTrace(trace);
+    const warmupRequests = planWarmupRequests(flat.requestCount, options);
+    const length = flat.eventIds.length;
+    const nextInput = new Float64Array(length);
+    const never = length + 1;
+    const lastInput = new Int32Array(flat.uniqueBlocks).fill(-1);
+    let totalMeasuredTokens = 0;
+    for (let index = length - 1; index >= 0; index -= 1) {
+      const id = flat.eventIds[index];
+      const seen = lastInput[id];
+      nextInput[index] = seen >= 0 ? seen : never;
+      if (flat.eventIsInput[index]) {
+        lastInput[id] = index;
+        if (flat.eventRequest[index] >= warmupRequests) totalMeasuredTokens += flat.eventTokens[index];
+      }
+    }
+    return Object.assign({}, flat, { nextInput, warmupRequests, totalMeasuredTokens });
+  }
+
+  function emptyPlanResult(policy, capacity, plan) {
+    return {
+      policy,
+      cacheBlocks: capacity,
+      warmupRequests: plan.warmupRequests,
+      hitTokens: 0,
+      totalTokens: plan.totalMeasuredTokens,
+      hitRate: 0,
+    };
+  }
+
+  function simulateOptimalPlan(plan, capacity) {
+    if (!plan.eventIds.length || capacity <= 0) return emptyPlanResult("optimal", capacity, plan);
+    const cache = new Map();
+    const heap = new MaxHeap();
+    let hitTokens = 0;
+    function pushState(id, nextUse) {
+      const version = ((cache.get(id) && cache.get(id).version) || 0) + 1;
+      cache.set(id, { nextUse, version });
+      heap.push({ id, nextUse, version });
+    }
+    // Belady with bypass: when the cache is full, only admit the incoming block
+    // if it will be reused strictly sooner than the farthest-future cached block;
+    // otherwise leave the cache untouched (no point caching a block that will be
+    // needed later than one we already hold). Returns true when room was made.
+    function evictForCandidate(candidateNext) {
+      for (;;) {
+        const top = heap.pop();
+        if (!top) return true;
+        const current = cache.get(top.id);
+        if (!current || current.version !== top.version || current.nextUse !== top.nextUse) continue;
+        if (top.nextUse > candidateNext) {
+          cache.delete(top.id);
+          return true;
+        }
+        heap.push(top);
+        return false;
+      }
+    }
+    for (let index = 0; index < plan.eventIds.length; index += 1) {
+      const id = plan.eventIds[index];
+      const measured = plan.eventIsInput[index] && plan.eventRequest[index] >= plan.warmupRequests;
+      const hit = cache.has(id);
+      if (measured && hit) hitTokens += plan.eventTokens[index];
+      if (hit) {
+        pushState(id, plan.nextInput[index]);
+      } else if (cache.size < capacity) {
+        pushState(id, plan.nextInput[index]);
+      } else if (evictForCandidate(plan.nextInput[index])) {
+        pushState(id, plan.nextInput[index]);
+      }
+    }
+    return {
+      policy: "optimal",
+      cacheBlocks: capacity,
+      warmupRequests: plan.warmupRequests,
+      hitTokens,
+      totalTokens: plan.totalMeasuredTokens,
+      hitRate: plan.totalMeasuredTokens ? hitTokens / plan.totalMeasuredTokens : 0,
+    };
+  }
+
+  function simulatePlanPolicy(plan, cacheBlocks, policy) {
+    const normalizedPolicy = policy || "lru";
+    const capacity = Math.max(0, Math.floor(toNumber(cacheBlocks, 0)));
+    if (!plan.eventIds.length || capacity <= 0) return emptyPlanResult(normalizedPolicy, capacity, plan);
+    if (normalizedPolicy === "optimal") {
+      const result = simulateOptimalPlan(plan, capacity);
+      result.policy = normalizedPolicy;
+      return result;
+    }
+
+    // Block ids are interned to 0..uniqueBlocks-1, so membership and LRU order
+    // ride on typed arrays — no Map churn (which V8 compacts on repeated
+    // delete+set) and no per-eviction iterator allocation.
+    const n = plan.uniqueBlocks;
+    const inCache = new Uint8Array(n);
+    let size = 0;
+    let hitTokens = 0;
+
+    if (normalizedPolicy === "fifo") {
+      const queue = new Int32Array(plan.eventIds.length);
+      let qHead = 0;
+      let qTail = 0;
+      for (let index = 0; index < plan.eventIds.length; index += 1) {
+        const id = plan.eventIds[index];
+        const measured = plan.eventIsInput[index] && plan.eventRequest[index] >= plan.warmupRequests;
+        const hit = inCache[id] === 1;
+        if (measured && hit) hitTokens += plan.eventTokens[index];
+        if (!hit) {
+          if (size >= capacity) {
+            while (qHead < qTail) {
+              const victim = queue[qHead];
+              qHead += 1;
+              if (inCache[victim] === 1) {
+                inCache[victim] = 0;
+                size -= 1;
+                break;
+              }
+            }
+          }
+          if (size < capacity) {
+            inCache[id] = 1;
+            size += 1;
+            queue[qTail] = id;
+            qTail += 1;
+          }
+        }
+      }
+    } else {
+      // LRU as a doubly linked list over integer ids (head = oldest, tail = newest).
+      const prev = new Int32Array(n).fill(-1);
+      const next = new Int32Array(n).fill(-1);
+      let lruHead = -1;
+      let lruTail = -1;
+      for (let index = 0; index < plan.eventIds.length; index += 1) {
+        const id = plan.eventIds[index];
+        const measured = plan.eventIsInput[index] && plan.eventRequest[index] >= plan.warmupRequests;
+        const hit = inCache[id] === 1;
+        if (measured && hit) hitTokens += plan.eventTokens[index];
+        if (hit) {
+          if (id !== lruTail) {
+            const p = prev[id];
+            const nx = next[id];
+            if (p !== -1) next[p] = nx;
+            else lruHead = nx;
+            if (nx !== -1) prev[nx] = p;
+            prev[id] = lruTail;
+            next[id] = -1;
+            if (lruTail !== -1) next[lruTail] = id;
+            lruTail = id;
+          }
+        } else {
+          if (size >= capacity) {
+            const victim = lruHead;
+            const nx = next[victim];
+            lruHead = nx;
+            if (nx !== -1) prev[nx] = -1;
+            else lruTail = -1;
+            prev[victim] = -1;
+            next[victim] = -1;
+            inCache[victim] = 0;
+            size -= 1;
+          }
+          inCache[id] = 1;
+          size += 1;
+          prev[id] = lruTail;
+          next[id] = -1;
+          if (lruTail !== -1) next[lruTail] = id;
+          lruTail = id;
+          if (lruHead === -1) lruHead = id;
+        }
+      }
+    }
+
+    return {
+      policy: normalizedPolicy,
+      cacheBlocks: capacity,
+      warmupRequests: plan.warmupRequests,
+      hitTokens,
+      totalTokens: plan.totalMeasuredTokens,
+      hitRate: plan.totalMeasuredTokens ? hitTokens / plan.totalMeasuredTokens : 0,
+    };
   }
 
   function simulatePolicy(trace, cacheBlocks, policy, options) {
-    const requests = normalizeRequests(trace);
-    const normalizedPolicy = policy || "lru";
-    const capacity = Math.max(0, Math.floor(toNumber(cacheBlocks, 0)));
-    const warmupFraction = toNumber(
-      options && options.warmupFraction,
-      trace && trace.warmupFraction ? trace.warmupFraction : DEFAULT_WARMUP_FRACTION,
-    );
-    const warmupRequests = clamp(
-      toInteger(
-        options && Number.isFinite(Number(options.warmupRequests))
-          ? options.warmupRequests
-          : requests.length * warmupFraction,
-        0,
-      ),
-      0,
-      requests.length,
-    );
-    const measuredTokens = totalMeasuredTokens(requests, warmupRequests);
-    if (!requests.length || capacity <= 0) {
-      return { policy: normalizedPolicy, cacheBlocks: capacity, warmupRequests, hitTokens: 0, totalTokens: measuredTokens, hitRate: 0 };
-    }
-
-    const cache = new Map();
-    const fifoQueue = [];
-    const futureQueues = normalizedPolicy === "optimal" ? buildFutureUseQueues(requests) : null;
-    let hitTokens = 0;
-    let totalTokens = 0;
-
-    function evictFifo() {
-      while (cache.size >= capacity && fifoQueue.length) {
-        const victim = fifoQueue.shift();
-        if (cache.delete(victim)) return;
-      }
-    }
-
-    function rememberFifo(id) {
-      if (cache.has(id)) return;
-      evictFifo();
-      if (cache.size < capacity) {
-        cache.set(id, true);
-        fifoQueue.push(id);
-      }
-    }
-
-    function rememberLru(id) {
-      if (cache.has(id)) {
-        cache.delete(id);
-        cache.set(id, true);
-        return;
-      }
-      while (cache.size >= capacity) cache.delete(cache.keys().next().value);
-      cache.set(id, true);
-    }
-
-    function nextUse(id) {
-      const queue = futureQueues.get(id);
-      return queue && queue.length ? queue[0] : Infinity;
-    }
-
-    function rememberOptimal(id) {
-      if (cache.has(id)) return;
-      if (cache.size < capacity) {
-        cache.set(id, true);
-        return;
-      }
-      const candidateNext = nextUse(id);
-      let victim = null;
-      let victimNext = -1;
-      cache.forEach((_, cachedId) => {
-        const cachedNext = nextUse(cachedId);
-        if (cachedNext > victimNext) {
-          victim = cachedId;
-          victimNext = cachedNext;
-        }
-      });
-      if (candidateNext < victimNext) {
-        cache.delete(victim);
-        cache.set(id, true);
-      }
-    }
-
-    function remember(id) {
-      if (normalizedPolicy === "fifo") rememberFifo(id);
-      else if (normalizedPolicy === "optimal") rememberOptimal(id);
-      else rememberLru(id);
-    }
-
-    requests.forEach((request, requestIndex) => {
-      if (futureQueues) consumeCurrentUses(futureQueues, request, requestIndex);
-      const measured = requestIndex >= warmupRequests;
-      request.inputBlocks.forEach((block) => {
-        const hit = cache.has(block.id);
-        if (measured) {
-          totalTokens += block.tokens;
-          if (hit) hitTokens += block.tokens;
-        }
-        remember(block.id);
-      });
-      request.appendBlocks.forEach((block) => remember(block.id));
-    });
-
-    return { policy: normalizedPolicy, cacheBlocks: capacity, warmupRequests, hitTokens, totalTokens, hitRate: totalTokens ? hitTokens / totalTokens : 0 };
+    const plan = buildExecutionPlan(trace, options || {});
+    return simulatePlanPolicy(plan, cacheBlocks, policy || "lru");
   }
 
   function estimateBytesPerToken(model, settings) {
@@ -463,22 +845,55 @@
     return DEFAULT_CAPACITY_GIB_VALUES.slice();
   }
 
-  function sweepCapacity(trace, model, settings) {
+  function sweepCapacity(trace, model, settings, onProgress) {
     const blockSize = toPositiveInteger(settings && settings.blockSize, trace && trace.blockSize ? trace.blockSize : DEFAULT_BLOCK_SIZE);
     const accountingSettings = Object.assign({}, settings || {}, { estimateTokens: traceEstimateTokens(trace, model) });
     const bytesPerToken = estimateBytesPerToken(model, accountingSettings);
     const bytesPerBlock = bytesPerToken * blockSize;
     const policies = (settings && settings.policies) || POLICIES;
-    const simulationTrace = Object.assign({}, trace, { normalizedRequests: normalizeRequests(trace) });
-    const points = capacityValues(settings || {}).map((gib) => {
+    const warmupFraction = settings && settings.warmupFraction;
+    // Build the flattened event stream + next-use plan once, then reuse it for
+    // every capacity point and policy. Capacities that can hold the whole
+    // working set never evict, so they equal the infinite-cache ceiling and skip
+    // simulation entirely.
+    const plan = buildExecutionPlan(trace, { warmupFraction });
+    const uniqueBlocks = plan.uniqueBlocks;
+    // The infinite-cache result equals any policy with capacity >= uniqueBlocks
+    // (no evictions ever happen), so compute it once with a cheap LRU pass.
+    let ceilingResult = null;
+    function ceilingFor(cacheBlocks) {
+      if (!ceilingResult) ceilingResult = simulatePlanPolicy(plan, Math.max(uniqueBlocks, 1), "lru");
+      return {
+        policy: "lru",
+        cacheBlocks,
+        warmupRequests: ceilingResult.warmupRequests,
+        hitTokens: ceilingResult.hitTokens,
+        totalTokens: ceilingResult.totalTokens,
+        hitRate: ceilingResult.hitRate,
+      };
+    }
+    const capValues = capacityValues(settings || {});
+    const totalPoints = capValues.length;
+    const points = capValues.map((gib, pointIndex) => {
       const cacheBlocks = cacheBlocksForGiB(gib, bytesPerBlock);
       const results = {};
       policies.forEach((policy) => {
-        results[policy] = simulatePolicy(simulationTrace, cacheBlocks, policy, { warmupFraction: settings && settings.warmupFraction });
+        if (uniqueBlocks > 0 && cacheBlocks >= uniqueBlocks) {
+          results[policy] = Object.assign(ceilingFor(cacheBlocks), { policy });
+        } else {
+          results[policy] = simulatePlanPolicy(plan, cacheBlocks, policy);
+        }
       });
+      if (typeof onProgress === "function") onProgress(pointIndex + 1, totalPoints);
       return { gib, cacheBlocks, results };
     });
-    return { blockSize, bytesPerToken, bytesPerBlock, points, policies };
+    const sweep = { blockSize, bytesPerToken, bytesPerBlock, points, policies };
+    if (settings && settings.computeCeiling) {
+      const c = ceilingFor(0);
+      sweep.reuseCeiling = c.hitRate;
+      sweep.warmupRequests = c.warmupRequests;
+    }
+    return sweep;
   }
 
   function stableValue(value) {
@@ -705,6 +1120,33 @@
     return `${formatNumber(value * 100, 1)}%`;
   }
 
+  function formatDuration(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value)) return "—";
+    if (value < 1) return `${Math.round(value * 1000)}ms`;
+    if (value < 60) return `${value < 10 ? value.toFixed(1) : Math.round(value)}s`;
+    if (value < 3600) return `${value < 600 ? (value / 60).toFixed(1) : Math.round(value / 60)}m`;
+    return `${(value / 3600).toFixed(1)}h`;
+  }
+
+  function formatTokensPerSec(tps) {
+    const value = Number(tps);
+    if (!Number.isFinite(value)) return "—";
+    if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M tok/s`;
+    if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k tok/s`;
+    return `${Math.round(value)} tok/s`;
+  }
+
+  function formatCompactNumber(value) {
+    const x = Number(value);
+    if (!Number.isFinite(x)) return "—";
+    const abs = Math.abs(x);
+    if (abs >= 1e6) return `${(x / 1e6).toFixed(1)}M`;
+    if (abs >= 1e3) return `${(x / 1e3).toFixed(1)}k`;
+    if (abs >= 10) return `${Math.round(x)}`;
+    return `${x.toFixed(1)}`;
+  }
+
   function formatCapacityGiB(gib) {
     const numeric = Number(gib);
     if (Number.isFinite(numeric) && numeric >= 1024 && numeric % 1024 === 0) return `${formatNumber(numeric / 1024, 0)} TiB`;
@@ -734,7 +1176,7 @@
     return help;
   }
 
-  function startSyncJob(input) {
+  function startSyncJob(input, onProgress) {
     let timer = null;
     let cancelled = false;
     const promise = new Promise((resolve, reject) => {
@@ -749,7 +1191,10 @@
         if (cancelled) return;
         try {
           if (!trace) {
-            trace = generateTrace(input.preset, input.params, input.seed || DEFAULT_SEED);
+            trace =
+              input.uploadText != null
+                ? parseUploadedTrace(input.uploadText, input.uploadOptions || {})
+                : generateTrace(input.preset, input.params, input.seed || DEFAULT_SEED);
             simulationTrace = Object.assign({}, trace, { normalizedRequests: normalizeRequests(trace) });
             const blockSize = toPositiveInteger(input.settings && input.settings.blockSize, trace.blockSize || DEFAULT_BLOCK_SIZE);
             const accountingSettings = Object.assign({}, input.settings || {}, { estimateTokens: traceEstimateTokens(trace, input.model) });
@@ -780,16 +1225,31 @@
             point = null;
             policyIndex = 0;
             pointIndex += 1;
+            if (typeof onProgress === "function") onProgress(pointIndex, sweep.values.length);
           }
 
           if (pointIndex >= sweep.values.length) {
             delete sweep.values;
+            if (input.settings && input.settings.computeCeiling) {
+              const ceiling = infiniteCacheReuse(simulationTrace, {
+                warmupFraction: input.settings.warmupFraction,
+              });
+              sweep.reuseCeiling = ceiling.hitRate;
+              sweep.warmupRequests = ceiling.warmupRequests;
+            }
+            let timeStats = null;
+            try {
+              timeStats = computeTimeSeries(trace);
+            } catch (error) {
+              timeStats = null;
+            }
             resolve({
               jobId: input.jobId,
               cacheKey: input.cacheKey,
               preset: input.preset,
               trace,
               sweep,
+              timeStats,
             });
             return;
           }
@@ -810,21 +1270,31 @@
     };
   }
 
-  function startWorkerJob(input, options) {
+  function startWorkerJob(input, options, onProgress) {
     const worker = new Worker(options.workerUrl);
     let settled = false;
     const promise = new Promise((resolve, reject) => {
       worker.onmessage = (event) => {
+        const message = event.data || {};
+        if (message.type === "progress") {
+          if (typeof onProgress === "function") onProgress(message.completed, message.total);
+          return;
+        }
         settled = true;
         worker.terminate();
-        const message = event.data || {};
-        if (message.error) reject(new Error(message.error));
-        else resolve(message.result || message);
+        if (message.error) {
+          if (message.stack && typeof console !== "undefined") console.error("KV Cache Lab worker error:\n" + message.stack);
+          reject(new Error(message.error));
+        } else {
+          resolve(message.result || message);
+        }
       };
       worker.onerror = (event) => {
         settled = true;
         worker.terminate();
-        reject(new Error(event.message || "Worker failed"));
+        const where = event && event.filename ? ` (${event.filename}:${event.lineno || 0}:${event.colno || 0})` : "";
+        if (typeof console !== "undefined") console.error("KV Cache Lab worker failed:", event && (event.message || event));
+        reject(new Error((event && event.message ? event.message : "Worker failed") + where));
       };
       worker.postMessage(
         Object.assign({}, input, {
@@ -1128,12 +1598,148 @@
     });
   }
 
+  // Mini chart sharing the main hit-rate chart's exact frame style (viewBox,
+  // margins, fonts, axis/grid colors) so the temporal panels look native.
+  function drawMiniChart(svg, opts) {
+    if (!svg) return;
+    clearSvg(svg);
+    const width = 780;
+    const height = 380;
+    const margin = { top: 42, right: 32, bottom: 54, left: 64 };
+    const plotWidth = width - margin.left - margin.right;
+    const plotHeight = height - margin.top - margin.bottom;
+    const vals = opts.values || [];
+    const n = vals.length;
+    const yMax = opts.yMax != null ? opts.yMax : Math.max(1e-9, ...vals);
+    const yFmt = opts.yFormat || ((v) => String(v));
+    const color = opts.color || POLICY_COLORS.fifo;
+    const yScale = (v) => margin.top + (1 - clamp(v / yMax, 0, 1)) * plotHeight;
+
+    svg.appendChild(svgNode("rect", { x: 0, y: 0, width, height, fill: "#ffffff" }));
+    [0, 0.25, 0.5, 0.75, 1].forEach((tick) => {
+      const y = yScale(yMax * tick);
+      svg.appendChild(svgNode("line", { x1: margin.left, y1: y, x2: width - margin.right, y2: y, stroke: "#e2e8f0", "stroke-width": 1 }));
+      const label = svgNode("text", { x: margin.left - 12, y: y + 4, "text-anchor": "end", "font-size": 12, fill: "#64748b" });
+      label.textContent = yFmt(yMax * tick);
+      svg.appendChild(label);
+    });
+
+    if (opts.kind === "bars") {
+      const band = plotWidth / Math.max(1, n);
+      vals.forEach((v, i) => {
+        const bx = margin.left + i * band + band * 0.18;
+        const by = yScale(v);
+        svg.appendChild(svgNode("rect", { x: bx, y: by, width: band * 0.64, height: height - margin.bottom - by, fill: color, rx: 2 }));
+        const cx = margin.left + i * band + band * 0.5;
+        const label = svgNode("text", { x: cx, y: height - 20, "text-anchor": "middle", "font-size": 12, fill: "#64748b" });
+        label.textContent = (opts.barLabels && opts.barLabels[i]) || "";
+        svg.appendChild(label);
+      });
+    } else {
+      const xAt = (i) => (n <= 1 ? margin.left + plotWidth / 2 : margin.left + (i / (n - 1)) * plotWidth);
+      (opts.xTicks || []).forEach((t) => {
+        const x = margin.left + t.pos * plotWidth;
+        svg.appendChild(svgNode("line", { x1: x, y1: margin.top, x2: x, y2: height - margin.bottom, stroke: "#f1f5f9", "stroke-width": 1 }));
+        const label = svgNode("text", { x, y: height - 20, "text-anchor": "middle", "font-size": 12, fill: "#64748b" });
+        label.textContent = t.label;
+        svg.appendChild(label);
+      });
+      const pts = vals.map((v, i) => `${xAt(i)},${yScale(v)}`).join(" ");
+      if (opts.kind === "area") {
+        svg.appendChild(svgNode("polygon", { points: `${margin.left},${height - margin.bottom} ${pts} ${width - margin.right},${height - margin.bottom}`, fill: color, "fill-opacity": 0.15 }));
+      }
+      svg.appendChild(svgNode("polyline", { points: pts, fill: "none", stroke: color, "stroke-width": 3, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    }
+
+    svg.appendChild(svgNode("line", { x1: margin.left, y1: height - margin.bottom, x2: width - margin.right, y2: height - margin.bottom, stroke: "#94a3b8", "stroke-width": 1.2 }));
+    svg.appendChild(svgNode("line", { x1: margin.left, y1: margin.top, x2: margin.left, y2: height - margin.bottom, stroke: "#94a3b8", "stroke-width": 1.2 }));
+
+    const yLabelX = 13;
+    const yLabel = svgNode("text", {
+      x: yLabelX,
+      y: margin.top + plotHeight / 2,
+      transform: `rotate(-90 ${yLabelX} ${margin.top + plotHeight / 2})`,
+      "text-anchor": "middle",
+      "font-size": 12,
+      fill: "#475569",
+      "font-weight": 700,
+    });
+    yLabel.textContent = opts.yTitle || "";
+    svg.appendChild(yLabel);
+
+    const xLabel = svgNode("text", { x: margin.left + plotWidth / 2, y: height - 5, "text-anchor": "middle", "font-size": 12, fill: "#475569", "font-weight": 700 });
+    xLabel.textContent = opts.xTitle || "";
+    svg.appendChild(xLabel);
+  }
+
+  function timeAxisTicks(timeStats) {
+    const buckets = timeStats.timeBuckets;
+    return [0, 0.25, 0.5, 0.75, 1].map((pos) => {
+      const i = Math.min(buckets.length - 1, Math.round(pos * (buckets.length - 1)));
+      return { pos, label: `+${formatDuration(buckets[i].offset)}` };
+    });
+  }
+
+  function renderTimeStats(root, timeStats) {
+    const section = root.querySelector("[data-lab-timeseries]");
+    if (!section) return;
+    if (!timeStats || !timeStats.timeBuckets || !timeStats.timeBuckets.length) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    const xTicks = timeAxisTicks(timeStats);
+
+    drawMiniChart(root.querySelector("[data-lab-chart-hitrate]"), {
+      kind: "line",
+      values: timeStats.timeBuckets.map((b) => b.hitRate),
+      yMax: 1,
+      yFormat: (v) => formatPercent(v),
+      yTitle: "Prefill token hit rate",
+      xTitle: "Time since trace start",
+      color: POLICY_COLORS.lru,
+      xTicks,
+    });
+
+    const peakRate = Math.max(1e-9, ...timeStats.timeBuckets.map((b) => b.newTokensPerSec));
+    drawMiniChart(root.querySelector("[data-lab-chart-production]"), {
+      kind: "area",
+      values: timeStats.timeBuckets.map((b) => b.newTokensPerSec),
+      yMax: peakRate,
+      yFormat: (v) => formatCompactNumber(v),
+      yTitle: "New KV (tokens/s)",
+      xTitle: "Time since trace start",
+      color: POLICY_COLORS.fifo,
+      xTicks,
+    });
+
+    const peakShare = Math.max(1e-9, ...timeStats.reuseHistogram.map((b) => b.share));
+    drawMiniChart(root.querySelector("[data-lab-chart-reuse]"), {
+      kind: "bars",
+      values: timeStats.reuseHistogram.map((b) => b.share),
+      barLabels: timeStats.reuseHistogram.map((b) => b.label),
+      yMax: peakShare,
+      yFormat: (v) => formatPercent(v),
+      yTitle: "Share of reused tokens",
+      xTitle: "Time since previous use",
+      color: POLICY_COLORS.optimal,
+    });
+  }
+
   function renderResults(root, preset, trace, sweep, metadata) {
     const isPrecomputed = sweep && sweep.precomputed;
+    const isUpload = trace && trace.presetId === UPLOAD_PRESET_ID;
     const sourceKind = trace && trace.sourceKind;
+    const summary = (trace && trace.summary) || {};
+    const skippedNote =
+      isUpload && (summary.skipped || summary.parseErrors)
+        ? ` Skipped ${formatInteger((summary.skipped || 0) + (summary.parseErrors || 0))} unparseable/empty line(s).`
+        : "";
     const modeNote = isPrecomputed
       ? "This chart uses offline precomputed curves from a normalized real trace; the browser does not replay the full trace."
-      : "Deterministic simulation converts the selected preset into block requests, skips the warmup window, and reports prefill input-token hits.";
+      : isUpload
+        ? `Computed live in your browser from your uploaded trace; the file never leaves your device.${skippedNote}`
+        : "Deterministic simulation converts the selected preset into block requests, skips the warmup window, and reports prefill input-token hits.";
     const identityNote =
       sourceKind === "agent_text"
         ? "This agent trace is approximated from message/span text because the source does not publish block ids."
@@ -1190,13 +1796,139 @@
       preset: root.querySelector("[data-lab-input='preset']"),
     };
     const paramInputs = Array.from(root.querySelectorAll("[data-lab-param]"));
+    const uploadInput = root.querySelector("[data-lab-upload-input]");
+    const uploadZone = root.querySelector("[data-lab-upload-zone]");
+    const uploadClear = root.querySelector("[data-lab-upload-clear]");
+    const uploadBlockSizeInput = root.querySelector("[data-lab-upload-blocksize]");
+    const progressEl = root.querySelector("[data-lab-progress]");
+    const progressFill = root.querySelector("[data-lab-progress-fill]");
+    const progressText = root.querySelector("[data-lab-progress-text]");
+    let uploadState = null;
+
+    function showProgress() {
+      if (!progressEl) return;
+      progressEl.hidden = false;
+      if (progressFill) progressFill.style.width = "0%";
+      if (progressText) progressText.textContent = "0%";
+    }
+
+    function setProgress(completed, total) {
+      if (!progressEl) return;
+      progressEl.hidden = false;
+      const fraction = total > 0 ? Math.max(0, Math.min(1, completed / total)) : 0;
+      if (progressFill) progressFill.style.width = `${(fraction * 100).toFixed(0)}%`;
+      if (progressText) progressText.textContent = `${completed}/${total}`;
+    }
+
+    function hideProgress() {
+      if (progressEl) progressEl.hidden = true;
+    }
+
+    function failJob(phase, error) {
+      hideProgress();
+      if (typeof console !== "undefined") console.error(`KV Cache Lab ${phase} error:`, error);
+      root.dataset.state = "error";
+      setStatus(root, phase === "render" ? "Render failed" : "Calculation failed");
+      setText(root, "[data-lab-output='note']", (error && error.message) || String(error));
+    }
+
+    function detectBlockSize(text) {
+      const lines = String(text || "").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const record = JSON.parse(line);
+          if (record && Number(record.block_size) > 0) return Math.floor(Number(record.block_size));
+        } catch (error) {
+          // keep scanning until the first parseable record
+        }
+        break;
+      }
+      return null;
+    }
+
+    function currentUploadBlockSize() {
+      const typed = uploadBlockSizeInput && Number(uploadBlockSizeInput.value);
+      if (typed && typed > 0) return Math.floor(typed);
+      if (uploadState && uploadState.detectedBlockSize) return uploadState.detectedBlockSize;
+      return UPLOAD_BLOCK_SIZE;
+    }
 
     function selectedModel() {
       return modelById(models, inputs.model.value);
     }
 
     function selectedPreset() {
+      if (uploadState && inputs.preset.value === UPLOAD_PRESET_ID) return uploadState.preset;
       return presetById(presets, inputs.preset.value);
+    }
+
+    function setUploadStatus(text) {
+      const node = root.querySelector("[data-lab-upload-status]");
+      if (node) node.textContent = text || "";
+    }
+
+    function setUploadOption(label) {
+      let option = inputs.preset.querySelector(`option[value="${UPLOAD_PRESET_ID}"]`);
+      if (!option) {
+        option = document.createElement("option");
+        option.value = UPLOAD_PRESET_ID;
+        inputs.preset.appendChild(option);
+      }
+      option.textContent = label;
+      inputs.preset.value = UPLOAD_PRESET_ID;
+    }
+
+    function loadUploadText(text, fileName) {
+      const label = fileName || "Uploaded trace";
+      const detected = detectBlockSize(text);
+      uploadState = {
+        text,
+        fileName: label,
+        detectedBlockSize: detected,
+        token: `${text.length}:${label}`,
+        preset: { id: UPLOAD_PRESET_ID, label, summary: "", sources: [], defaults: {} },
+      };
+      if (uploadBlockSizeInput) {
+        uploadBlockSizeInput.value = "";
+        uploadBlockSizeInput.placeholder = detected ? `auto (${detected})` : "auto (512)";
+      }
+      setUploadOption(`Uploaded: ${label}`);
+      populateFamilies(inputs.modelFamily.value);
+      populateModels(inputs.model.value);
+      syncModelControls();
+      syncTraceHelp();
+      setUploadStatus(`Loaded ${label}`);
+      scheduleUpdate(0);
+    }
+
+    function clearUpload() {
+      uploadState = null;
+      const option = inputs.preset.querySelector(`option[value="${UPLOAD_PRESET_ID}"]`);
+      if (option) option.remove();
+      if (uploadInput) uploadInput.value = "";
+      if (uploadBlockSizeInput) {
+        uploadBlockSizeInput.value = "";
+        uploadBlockSizeInput.placeholder = "auto";
+      }
+      inputs.preset.value = presets[0].id;
+      setUploadStatus("");
+      applyPresetDefaults();
+      populateFamilies(inputs.modelFamily.value);
+      populateModels(inputs.model.value);
+      syncModelControls();
+      syncTraceHelp();
+      scheduleUpdate(0);
+    }
+
+    function readUploadFile(file) {
+      if (!file) return;
+      setUploadStatus(`Reading ${file.name}…`);
+      const reader = new FileReader();
+      reader.onload = () => loadUploadText(String(reader.result || ""), file.name);
+      reader.onerror = () => setUploadStatus("Failed to read file");
+      reader.readAsText(file);
     }
 
     function syncTraceHelp() {
@@ -1312,33 +2044,120 @@
       };
     }
 
-    function startJob(input) {
+    function startJob(input, onProgress) {
       const canUseWorker =
         runtimeOptions.workerUrl &&
         runtimeOptions.calculatorUrl &&
         runtimeOptions.labUrl &&
         typeof Worker === "function";
-      if (canUseWorker) {
-        root.dataset.computeMode = "worker";
-        try {
-          return startWorkerJob(input, runtimeOptions);
-        } catch (error) {
-          root.dataset.computeMode = "fallback";
-          return startSyncJob(input);
-        }
+      if (!canUseWorker) {
+        root.dataset.computeMode = "fallback";
+        return startSyncJob(input, onProgress);
       }
-      root.dataset.computeMode = "fallback";
-      return startSyncJob(input);
+      root.dataset.computeMode = "worker";
+      let workerJob = null;
+      try {
+        workerJob = startWorkerJob(input, runtimeOptions, onProgress);
+      } catch (error) {
+        root.dataset.computeMode = "fallback";
+        return startSyncJob(input, onProgress);
+      }
+      // If the Web Worker fails at runtime (e.g. it can't load its scripts in
+      // this environment), transparently retry on the main thread instead of
+      // surfacing a hard failure. The sync path is identical and self-contained.
+      let cancelled = false;
+      let fallbackJob = null;
+      const promise = workerJob.promise.catch((error) => {
+        if (cancelled) throw error;
+        if (typeof console !== "undefined") {
+          console.warn("KV Cache Lab worker failed; retrying on the main thread.", error && error.message);
+        }
+        root.dataset.computeMode = "fallback";
+        fallbackJob = startSyncJob(input, onProgress);
+        return fallbackJob.promise;
+      });
+      return {
+        promise,
+        cancel() {
+          cancelled = true;
+          workerJob.cancel();
+          if (fallbackJob) fallbackJob.cancel();
+        },
+      };
     }
 
     function applyResult(result, fromCache) {
+      hideProgress();
       renderResults(root, result.preset || selectedPreset(), result.trace, result.sweep, metadata);
+      renderTimeStats(root, result.timeStats);
       root.dataset.state = "ready";
       setStatus(root, fromCache ? "Cached" : result.sweep && result.sweep.precomputed ? "Precomputed" : "Ready");
     }
 
+    function runUploadJob(preset) {
+      if (!uploadState) {
+        root.dataset.state = "ready";
+        setStatus(root, "Ready");
+        setText(root, "[data-lab-output='note']", "Upload a Mooncake-schema JSONL trace to compute its hit-rate curve.");
+        return;
+      }
+      const model = selectedModel();
+      const blockSize = currentUploadBlockSize();
+      const settings = Object.assign(readSettings(blockSize), { computeCeiling: true });
+      const cacheKey = `upload:${uploadState.token}|bs=${blockSize}|${modelSweepKey(model, settings)}`;
+      const jobId = latestJobId + 1;
+      latestJobId = jobId;
+      if (activeJob) {
+        activeJob.cancel();
+        activeJob = null;
+      }
+      if (resultCache.has(cacheKey)) {
+        applyResult(resultCache.get(cacheKey), true);
+        return;
+      }
+      root.dataset.state = "calculating";
+      setStatus(root, "Calculating...");
+      showProgress();
+      activeJob = startJob(
+        {
+          jobId,
+          cacheKey,
+          preset,
+          model,
+          settings,
+          uploadText: uploadState.text,
+          uploadOptions: { blockSize, sourceId: "upload", label: uploadState.fileName },
+        },
+        (completed, total) => {
+          if (jobId === latestJobId) setProgress(completed, total);
+        },
+      );
+      activeJob.promise
+        .then((result) => {
+          if (!shouldApplyJobResult(latestJobId, result)) return;
+          activeJob = null;
+          hideProgress();
+          rememberCachedResult(resultCache, cacheKey, result);
+          try {
+            applyResult(result, false);
+          } catch (error) {
+            failJob("render", error);
+          }
+        })
+        .catch((error) => {
+          if (jobId !== latestJobId) return;
+          activeJob = null;
+          failJob("compute", error);
+        });
+    }
+
     function update() {
       try {
+        const activePreset = selectedPreset();
+        if (activePreset.id === UPLOAD_PRESET_ID) {
+          runUploadJob(activePreset);
+          return;
+        }
         const baseInput = computationInput();
         const precomputedResult = precomputedResultFor(precomputed, baseInput.preset, baseInput.model, baseInput.settings);
         if (precomputed && precomputed.traces) {
@@ -1375,25 +2194,29 @@
 
         root.dataset.state = "calculating";
         setStatus(root, "Calculating...");
-        activeJob = startJob(Object.assign({ jobId, cacheKey }, baseInput));
+        showProgress();
+        activeJob = startJob(Object.assign({ jobId, cacheKey }, baseInput), (completed, total) => {
+          if (jobId === latestJobId) setProgress(completed, total);
+        });
         activeJob.promise
           .then((result) => {
             if (!shouldApplyJobResult(latestJobId, result)) return;
             activeJob = null;
+            hideProgress();
             rememberCachedResult(resultCache, cacheKey, result);
-            applyResult(result, false);
+            try {
+              applyResult(result, false);
+            } catch (error) {
+              failJob("render", error);
+            }
           })
           .catch((error) => {
             if (jobId !== latestJobId) return;
             activeJob = null;
-            root.dataset.state = "error";
-            setStatus(root, "Calculation failed");
-            setText(root, "[data-lab-output='note']", error.message);
+            failJob("compute", error);
           });
       } catch (error) {
-        root.dataset.state = "error";
-        setStatus(root, "Calculation failed");
-        setText(root, "[data-lab-output='note']", error.message);
+        failJob("compute", error);
       }
     }
 
@@ -1446,6 +2269,36 @@
       input.addEventListener("change", () => scheduleUpdate(0));
     });
 
+    if (uploadInput) {
+      uploadInput.addEventListener("change", () => readUploadFile(uploadInput.files && uploadInput.files[0]));
+    }
+    if (uploadClear) {
+      uploadClear.addEventListener("click", clearUpload);
+    }
+    if (uploadBlockSizeInput) {
+      uploadBlockSizeInput.addEventListener("input", () => {
+        if (uploadState && inputs.preset.value === UPLOAD_PRESET_ID) scheduleUpdate(INPUT_DEBOUNCE_MS);
+      });
+    }
+    if (uploadZone) {
+      ["dragenter", "dragover"].forEach((eventName) =>
+        uploadZone.addEventListener(eventName, (event) => {
+          event.preventDefault();
+          uploadZone.dataset.dragging = "true";
+        }),
+      );
+      ["dragleave", "drop"].forEach((eventName) =>
+        uploadZone.addEventListener(eventName, (event) => {
+          event.preventDefault();
+          delete uploadZone.dataset.dragging;
+        }),
+      );
+      uploadZone.addEventListener("drop", (event) => {
+        const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+        readUploadFile(file);
+      });
+    }
+
     scheduleUpdate(0);
   }
 
@@ -1487,12 +2340,19 @@
     BYTES_PER_GIB,
     DEFAULT_CAPACITY_GIB_VALUES,
     POLICY_LABELS,
+    UPLOAD_PRESET_ID,
+    blockTokens,
     cacheBlocksForGiB,
+    computeTimeSeries,
     createCacheKey,
     estimateBytesPerToken,
     generateTrace,
+    infiniteCacheReuse,
     mount,
     modelSweepKey,
+    namespacedBlocks,
+    normalizeMooncakeRecord,
+    parseUploadedTrace,
     precomputedResultFor,
     runLabComputation,
     simulatePolicy,
