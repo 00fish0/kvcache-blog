@@ -372,12 +372,16 @@ test("parseUploadedTrace builds a trace from Mooncake JSONL and skips bad lines"
   const trace = parseUploadedTrace(MOONCAKE_JSONL, { blockSize: 1 });
   assert.equal(trace.presetId, UPLOAD_PRESET_ID);
   assert.equal(trace.sourceKind, "hash");
-  assert.equal(trace.requests.length, 3);
+  assert.equal(trace.summary.requests, 3);
   assert.equal(trace.summary.parseErrors, 1);
   assert.equal(trace.summary.skipped, 1);
   // unique block ids: 1,2,3,4 -> 4
   assert.equal(trace.summary.uniqueBlocks, 4);
-  assert.equal(trace.requests[0].inputBlocks[0].id, "upload:1");
+  // interned event stream: 3 requests x 3 blocks = 9 events, ids interned from 0
+  assert.equal(trace.__flat.requestCount, 3);
+  assert.equal(trace.__flat.eventIds.length, 9);
+  assert.equal(trace.__flat.eventIds[0], 0);
+  assert.equal(trace.__flat.eventTokens[0], 1);
 });
 
 test("parseUploadedTrace throws when no valid records exist", () => {
@@ -427,11 +431,11 @@ test("parseUploadedTrace honors per-record block_size and option precedence", ()
   // auto-detected from the file's block_size field
   const auto = parseUploadedTrace(jsonl, {});
   assert.equal(auto.blockSize, 64);
-  assert.equal(auto.requests[0].inputBlocks[0].tokens, 64);
+  assert.equal(auto.__flat.eventTokens[0], 64);
   // explicit option overrides the file field
   const forced = parseUploadedTrace(jsonl, { blockSize: 32 });
   assert.equal(forced.blockSize, 32);
-  assert.equal(forced.requests[0].inputBlocks[0].tokens, 32);
+  assert.equal(forced.__flat.eventTokens[0], 32);
 });
 
 test("computeTimeSeries buckets reuse, hit rate, and production over time", () => {
@@ -469,7 +473,7 @@ test("parseUploadedTrace preserves timestamps for temporal stats", () => {
     JSON.stringify({ hash_ids: [1, 3], input_length: 128, block_size: 64, timestamp: 20 }),
   ].join("\n");
   const trace = parseUploadedTrace(jsonl, {});
-  assert.equal(trace.requests[0].timestamp, 10);
-  assert.equal(trace.requests[1].timestamp, 20);
+  assert.equal(trace.__timestamps[0], 10);
+  assert.equal(trace.__timestamps[1], 20);
   assert.ok(computeTimeSeries(trace));
 });

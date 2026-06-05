@@ -16,6 +16,14 @@
   const DEFAULT_WARMUP_FRACTION = 0.3;
   const DEFAULT_BLOCK_SIZE = 64;
   const UPLOAD_BLOCK_SIZE = 512;
+  // Huge-upload guards. The compact numeric interner + narrow event arrays cost
+  // ~13 B/event to parse (a 40M-event prefix is ~0.6 GB and streams in ~8s,
+  // reading only the needed head of the file), so the limiter is the sweep, not
+  // parsing. We cap at 40M events and bound how many workers get a plan copy
+  // during the sweep — each copy is ~17 B/event, so huge plans use fewer.
+  const UPLOAD_MAX_EVENTS = 40000000;
+  const PLAN_BYTES_PER_EVENT = 17;
+  const PLAN_COPY_BUDGET_BYTES = 1600000000;
   const UPLOAD_PRESET_ID = "__upload__";
   const DEFAULT_REQUESTS = 4000;
   const DEFAULT_CAPACITY_GIB_VALUES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -70,6 +78,7 @@
     "Hit rate ceiling": "Infinite-cache prefill token hit rate after warmup. A finite FIFO/LRU/Optimal cache cannot exceed this trace-level reuse upper bound.",
     "Native block size": "Source-native or declared block granularity used by the normalized trace. Real trace mode keeps this fixed instead of reinterpreting the trace at another block size.",
     "Max cache blocks": "Number of cache blocks that fit at the largest GiB budget on the x axis, after converting model precision and block size into bytes per block.",
+    "Loaded time span": "Wall-clock duration covered by the parsed requests (first to last timestamp). For a truncated upload this is the span of the loaded prefix, not the whole file.",
   };
 
   function toNumber(value, fallback) {
@@ -179,8 +188,37 @@
     };
   }
 
+  // Infinite-cache reuse over the interned event stream: integer ids index a
+  // Uint8 "seen" table instead of hashing block-id strings into a Set. Produces
+  // the same hitTokens/totalTokens as the requests-based path below.
+  function infiniteCacheReuseFlat(flat, opts) {
+    const requestCount = flat.requestCount;
+    const warmupRequests = Math.min(
+      requestCount,
+      Math.max(0, Math.floor(toNumber(opts.warmupRequests, requestCount * toNumber(opts.warmupFraction, DEFAULT_WARMUP_FRACTION)))),
+    );
+    const ids = flat.eventIds;
+    const tokens = flat.eventTokens;
+    const requestOf = flat.eventRequest;
+    const isInput = flat.eventIsInput;
+    const seen = new Uint8Array(flat.uniqueBlocks);
+    let hitTokens = 0;
+    let totalTokens = 0;
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index];
+      if (isInput[index] && requestOf[index] >= warmupRequests) {
+        const tok = tokens[index];
+        totalTokens += tok;
+        if (seen[id]) hitTokens += tok;
+      }
+      seen[id] = 1;
+    }
+    return { warmupRequests, hitTokens, totalTokens, hitRate: totalTokens ? hitTokens / totalTokens : 0 };
+  }
+
   function infiniteCacheReuse(trace, options) {
     const opts = options || {};
+    if (trace && trace.__flat) return infiniteCacheReuseFlat(trace.__flat, opts);
     const requests = Array.isArray(trace.requests) ? trace.requests : [];
     const warmupRequests = Math.min(
       requests.length,
@@ -205,79 +243,306 @@
     return { warmupRequests, hitTokens, totalTokens, hitRate: totalTokens ? hitTokens / totalTokens : 0 };
   }
 
-  // Parse uploaded JSONL (one Mooncake-schema record per line:
-  // {"hash_ids": [...], "input_length": N, "output_length": N}) into a trace
-  // that sweepCapacity()/simulatePolicy() can consume directly.
-  function parseUploadedTrace(text, options) {
+  // Growable typed-array event stream. The upload parser appends interned events
+  // here in a single pass, so we never allocate per-block {id, tokens} objects
+  // nor build a boxed [] that flattenTrace would later copy into a typed array.
+  // finalize() trims to the exact length so a cached result does not retain the
+  // doubled backing buffer.
+  function createEventStream(initialCapacity) {
+    let capacity = Math.max(16, Math.floor(initialCapacity) || 0);
+    let ids = new Int32Array(capacity);
+    let tokens = new Int32Array(capacity);
+    let request = new Int32Array(capacity);
+    let isInput = new Uint8Array(capacity);
+    let length = 0;
+    function grow() {
+      const next = capacity * 2;
+      const grownIds = new Int32Array(next); grownIds.set(ids); ids = grownIds;
+      const grownTokens = new Int32Array(next); grownTokens.set(tokens); tokens = grownTokens;
+      const grownRequest = new Int32Array(next); grownRequest.set(request); request = grownRequest;
+      const grownIsInput = new Uint8Array(next); grownIsInput.set(isInput); isInput = grownIsInput;
+      capacity = next;
+    }
+    return {
+      push(id, tok, requestIndex, input) {
+        if (length >= capacity) grow();
+        ids[length] = id;
+        tokens[length] = tok;
+        request[length] = requestIndex;
+        isInput[length] = input;
+        length += 1;
+      },
+      finalize(uniqueBlocks, requestCount) {
+        // If the arrays are nearly full (a pre-sized capped parse) hand back
+        // views to skip a transient full-size copy; otherwise trim the doubling
+        // slack with slice. Either way the worker→main clone is ~length-sized.
+        const trim = (array) => (length >= capacity * 0.875 ? array.subarray(0, length) : array.slice(0, length));
+        return {
+          eventIds: trim(ids),
+          eventTokens: trim(tokens),
+          eventRequest: trim(request),
+          eventIsInput: trim(isInput),
+          requestCount,
+          uniqueBlocks,
+        };
+      },
+    };
+  }
+
+  // Open-addressing hash map: numeric hash id -> dense id assigned in first-seen
+  // order. ~24 B/unique vs ~120 B for a string-keyed Map (and no String() per
+  // event), so far more of a huge trace fits. Grouping is identical to keying on
+  // String(id) because both collapse ids that are equal as float64 — so dense
+  // ids, uniqueBlocks, and hit rates come out byte-for-byte the same.
+  function createHashInterner(estimatedUnique) {
+    let capacity = 16;
+    const target = Math.max(16, Math.floor(estimatedUnique || 0) * 2);
+    while (capacity < target) capacity *= 2;
+    let mask = capacity - 1;
+    let keys = new Float64Array(capacity);
+    let slots = new Int32Array(capacity).fill(-1); // dense id, or -1 for empty
+    let size = 0;
+    const bitsBuffer = new ArrayBuffer(8);
+    const asFloat = new Float64Array(bitsBuffer);
+    const asInt = new Int32Array(bitsBuffer);
+    function hash(value) {
+      asFloat[0] = value;
+      let h = (asInt[0] ^ Math.imul(asInt[1], 0x85ebca6b)) | 0;
+      h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) | 0;
+      return (h ^ (h >>> 13)) >>> 0;
+    }
+    function grow() {
+      const oldKeys = keys;
+      const oldSlots = slots;
+      const oldCapacity = capacity;
+      capacity *= 2;
+      mask = capacity - 1;
+      keys = new Float64Array(capacity);
+      slots = new Int32Array(capacity).fill(-1);
+      for (let i = 0; i < oldCapacity; i += 1) {
+        const id = oldSlots[i];
+        if (id < 0) continue;
+        const value = oldKeys[i];
+        let j = hash(value) & mask;
+        while (slots[j] >= 0) j = (j + 1) & mask;
+        slots[j] = id;
+        keys[j] = value;
+      }
+    }
+    function intern(value) {
+      let i = hash(value) & mask;
+      for (;;) {
+        const id = slots[i];
+        if (id < 0) {
+          const assigned = size;
+          slots[i] = assigned;
+          keys[i] = value;
+          size += 1;
+          if (size * 4 >= capacity * 3) grow(); // keep load factor below 0.75
+          return assigned;
+        }
+        if (keys[i] === value) return id;
+        i = (i + 1) & mask;
+      }
+    }
+    return { intern, size: () => size };
+  }
+
+  // Single source of truth for turning JSONL record lines into interned events
+  // (one Mooncake-schema record per line: {"hash_ids":[...], "input_length":N}).
+  // Both the whole-string parser and the streaming parser feed lines here, so
+  // they stay byte-for-byte consistent. Honors maxRecords/maxEvents caps
+  // (checked after each complete request) so huge uploads stay memory-bounded.
+  // Block size precedence: explicit option > per-file "block_size" > default.
+  function createTraceIngester(options) {
     const opts = options || {};
-    // Block size precedence: explicit option > per-file "block_size" field > default.
-    // It must match the granularity the trace was blocked at (e.g. the serving
-    // page size) so per-block token weighting from input_length is correct.
     let blockSize = toInteger(opts.blockSize, 0);
-    const sourceId = opts.sourceId || "upload";
     const maxRecords = toInteger(opts.maxRecords, 0);
-    const lines = String(text || "").split(/\r?\n/);
-    const requests = [];
-    const uniqueBlocks = new Set();
+    const maxEvents = toInteger(opts.maxEvents, 0);
+    // When capping, pre-size near the cap so the event arrays don't grow by
+    // doubling (which transiently doubles memory) during a multi-GB parse.
+    const stream = createEventStream(maxEvents ? maxEvents + 1024 : opts.estimatedEvents || 1024);
+    const interner = createHashInterner(maxEvents ? (maxEvents / 4) | 0 : (opts.estimatedEvents || 0) / 4);
+    const timestamps = [];
+    const requestStarts = [];
     let totalInputTokens = 0;
     let parseErrors = 0;
     let skipped = 0;
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index].trim();
-      if (!line) continue;
+    let eventCount = 0;
+    let requestCount = 0;
+    let capped = false;
+    let tMin = Infinity;
+    let tMax = -Infinity;
+
+    // Returns false once a cap is reached (the caller should stop feeding lines).
+    function ingestLine(line) {
+      if (capped) return false;
       let record;
       try {
         record = JSON.parse(line);
       } catch (error) {
         parseErrors += 1;
-        continue;
+        return true;
       }
       if (!record || !Array.isArray(record.hash_ids) || !record.hash_ids.length) {
         skipped += 1;
-        continue;
+        return true;
       }
       if (!blockSize) blockSize = toPositiveInteger(record.block_size, UPLOAD_BLOCK_SIZE);
-      const normalized = normalizeMooncakeRecord(record, { id: sourceId, nativeBlockSize: blockSize });
-      if (!normalized.inputBlocks.length) {
-        skipped += 1;
-        continue;
+      const inputLength = toPositiveInteger(record.input_length, 1);
+      const hashIds = record.hash_ids;
+      const count = hashIds.length;
+      requestStarts.push(eventCount);
+      const timestamp = toNumber(record.timestamp, 0);
+      timestamps.push(timestamp);
+      if (timestamp < tMin) tMin = timestamp;
+      if (timestamp > tMax) tMax = timestamp;
+      for (let blockIndex = 0; blockIndex < count; blockIndex += 1) {
+        const intId = interner.intern(hashIds[blockIndex]);
+        const tok = blockTokens(inputLength, blockSize, blockIndex, count);
+        stream.push(intId, tok, requestCount, 1);
+        totalInputTokens += tok;
+        eventCount += 1;
       }
-      let inputTokens = 0;
-      normalized.inputBlocks.forEach((block) => {
-        inputTokens += block.tokens;
-        uniqueBlocks.add(block.id);
-      });
-      totalInputTokens += inputTokens;
-      requests.push({
-        id: requests.length,
-        timestamp: normalized.timestamp,
-        inputTokens: normalized.inputTokens,
-        outputTokens: normalized.outputTokens,
-        inputBlocks: normalized.inputBlocks,
-        appendBlocks: normalized.appendBlocks,
-      });
-      if (maxRecords && requests.length >= maxRecords) break;
+      requestCount += 1;
+      if ((maxRecords && requestCount >= maxRecords) || (maxEvents && eventCount >= maxEvents)) {
+        capped = true;
+        return false;
+      }
+      return true;
     }
-    if (!requests.length) {
-      throw new Error(
-        'No valid Mooncake records found. Each line must be JSON with a non-empty "hash_ids" array.',
-      );
-    }
-    return {
-      presetId: UPLOAD_PRESET_ID,
-      presetLabel: opts.label || "Uploaded trace",
-      sourceKind: "hash",
-      blockSize,
-      requests,
-      summary: {
-        requests: requests.length,
+
+    function finish() {
+      if (!requestCount) {
+        throw new Error(
+          'No valid Mooncake records found. Each line must be JSON with a non-empty "hash_ids" array.',
+        );
+      }
+      requestStarts.push(eventCount);
+      const uniqueBlocks = interner.size();
+      const summary = {
+        requests: requestCount,
         totalInputTokens,
-        averageInputTokens: requests.length ? totalInputTokens / requests.length : 0,
-        uniqueBlocks: uniqueBlocks.size,
+        averageInputTokens: requestCount ? totalInputTokens / requestCount : 0,
+        uniqueBlocks,
         parseErrors,
         skipped,
-      },
-    };
+      };
+      // Only present when truncated, so non-capped output is unchanged.
+      if (capped) summary.capped = true;
+      // Wall-clock span the parsed (possibly truncated) requests cover.
+      if (tMax > tMin) {
+        summary.tStart = tMin;
+        summary.tEnd = tMax;
+        summary.timeSpanSeconds = tMax - tMin;
+      }
+      return {
+        presetId: UPLOAD_PRESET_ID,
+        presetLabel: opts.label || "Uploaded trace",
+        sourceKind: "hash",
+        blockSize,
+        __flat: stream.finalize(uniqueBlocks, requestCount),
+        __timestamps: Float64Array.from(timestamps),
+        __requestStarts: Int32Array.from(requestStarts),
+        summary,
+      };
+    }
+
+    return { ingestLine, finish, isCapped: () => capped };
+  }
+
+  function parseUploadedTrace(text, options) {
+    const source = String(text || "");
+    const ingester = createTraceIngester(Object.assign({ estimatedEvents: (source.length / 32) | 0 }, options || {}));
+    const len = source.length;
+    let pos = 0;
+    while (pos < len) {
+      let newline = source.indexOf("\n", pos);
+      if (newline < 0) newline = len;
+      const line = source.slice(pos, newline).trim();
+      pos = newline + 1;
+      if (!line) continue;
+      if (!ingester.ingestLine(line)) break;
+    }
+    return ingester.finish();
+  }
+
+  // Streaming parser: consumes an async iterable of text chunks (e.g. a
+  // gzip-decompressed File stream) and builds the trace incrementally, never
+  // holding the whole text — the only way a multi-GB / .gz upload fits.
+  // onProgress(processedChars) is optional; maxEvents/maxRecords bound memory.
+  async function parseUploadedTraceStreaming(chunkIterable, options) {
+    const opts = options || {};
+    const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+    const ingester = createTraceIngester(opts);
+    let buffer = "";
+    let processed = 0;
+    let stop = false;
+    for await (const chunk of chunkIterable) {
+      if (stop) break;
+      const text = typeof chunk === "string" ? chunk : String(chunk);
+      processed += text.length;
+      buffer += text;
+      let start = 0;
+      let newline = buffer.indexOf("\n", start);
+      while (newline >= 0) {
+        const line = buffer.slice(start, newline).trim();
+        start = newline + 1;
+        if (line && !ingester.ingestLine(line)) {
+          stop = true;
+          break;
+        }
+        newline = buffer.indexOf("\n", start);
+      }
+      // Keep only the unfinished tail; never accumulate the whole file.
+      if (start > 0) buffer = buffer.slice(start);
+      if (onProgress) onProgress(processed);
+    }
+    if (!stop) {
+      const tail = buffer.trim();
+      if (tail) ingester.ingestLine(tail);
+    }
+    return ingester.finish();
+  }
+
+  // Browser/Worker only: File -> async iterable of decoded text chunks,
+  // decompressing gzip on the fly. onBytes(compressedByteLength) reports progress
+  // vs file.size. Returns an async generator (driven by getReader) rather than
+  // the raw stream, so callers don't depend on ReadableStream async-iteration
+  // (only shipped in newer Chrome).
+  function createTraceTextStream(file, gzip, onBytes) {
+    let raw = file.stream();
+    if (typeof onBytes === "function" && typeof TransformStream === "function") {
+      raw = raw.pipeThrough(
+        new TransformStream({
+          transform(chunk, controller) {
+            onBytes(chunk.byteLength || chunk.length || 0);
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+    }
+    const bytes = gzip ? raw.pipeThrough(new DecompressionStream("gzip")) : raw;
+    const textStream = bytes.pipeThrough(new TextDecoderStream());
+    return (async function* () {
+      const reader = textStream.getReader();
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          if (next.value) yield next.value;
+        }
+      } finally {
+        // cancel() (not just releaseLock) propagates upstream through the gzip +
+        // file streams, so hitting the event cap stops decompressing/reading the
+        // rest of the file instead of draining it in the background.
+        try {
+          await reader.cancel();
+        } catch (error) {
+          /* stream already closed/errored */
+        }
+      }
+    })();
   }
 
   // Trace-level temporal statistics (independent of cache policy/capacity):
@@ -287,6 +552,114 @@
   // gap between consecutive uses of a block feeds a reuse-time histogram.
   // Returns null when the trace has no usable timestamps (e.g. synthetic).
   function computeTimeSeries(trace) {
+    if (trace && trace.__flat && trace.__timestamps && trace.__requestStarts) {
+      return timeSeriesFromFlat(trace);
+    }
+    return timeSeriesFromRequests(trace);
+  }
+
+  // Shared tail: turn the per-bucket accumulators into the panel-ready result.
+  // Both the flat and requests walkers fill identical accumulators, so the
+  // numbers (and object shape) are the same regardless of which path ran.
+  function buildTimeSeriesResult(tMin, tMax, span, dt, bucketTotal, bucketHit, gapTokens, gapCount, totalTokens, reuseTokens) {
+    const timeBuckets = [];
+    for (let i = 0; i < TIME_BUCKETS; i += 1) {
+      const total = bucketTotal[i];
+      const hit = bucketHit[i];
+      timeBuckets.push({
+        tStart: tMin + i * dt,
+        tEnd: tMin + (i + 1) * dt,
+        offset: i * dt,
+        totalTokens: total,
+        hitTokens: hit,
+        newTokens: total - hit,
+        hitRate: total ? hit / total : 0,
+        tokensPerSec: dt > 0 ? total / dt : 0,
+        newTokensPerSec: dt > 0 ? (total - hit) / dt : 0,
+      });
+    }
+    const reuseHistogram = REUSE_GAP_BINS.map((bin, i) => ({
+      label: bin.label,
+      tokens: gapTokens[i],
+      count: gapCount[i],
+      share: reuseTokens ? gapTokens[i] / reuseTokens : 0,
+    }));
+    return {
+      tMin,
+      tMax,
+      span,
+      bucketSeconds: dt,
+      timeBuckets,
+      reuseHistogram,
+      totals: { totalTokens, reuseTokens, newTokens: totalTokens - reuseTokens },
+    };
+  }
+
+  // Fast path for uploaded traces: walk the interned event stream in timestamp
+  // order using integer ids into a typed last-seen table, instead of a string
+  // Map over per-block objects.
+  function timeSeriesFromFlat(trace) {
+    const flat = trace.__flat;
+    const ts = trace.__timestamps;
+    const starts = trace.__requestStarts;
+    const requestCount = flat.requestCount;
+    if (requestCount < 2) return null;
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    for (let r = 0; r < requestCount; r += 1) {
+      const t = ts[r];
+      if (t < tMin) tMin = t;
+      if (t > tMax) tMax = t;
+    }
+    if (!(tMax > tMin)) return null;
+    const order = new Array(requestCount);
+    for (let r = 0; r < requestCount; r += 1) order[r] = r;
+    order.sort((a, b) => ts[a] - ts[b]);
+
+    const span = tMax - tMin;
+    const dt = span / TIME_BUCKETS;
+    const bucketTotal = new Float64Array(TIME_BUCKETS);
+    const bucketHit = new Float64Array(TIME_BUCKETS);
+    const gapTokens = new Float64Array(REUSE_GAP_BINS.length);
+    const gapCount = new Float64Array(REUSE_GAP_BINS.length);
+    const lastTs = new Float64Array(flat.uniqueBlocks);
+    const hasLast = new Uint8Array(flat.uniqueBlocks);
+    const ids = flat.eventIds;
+    const tokens = flat.eventTokens;
+    const isInput = flat.eventIsInput;
+    let totalTokens = 0;
+    let reuseTokens = 0;
+
+    for (let oi = 0; oi < requestCount; oi += 1) {
+      const r = order[oi];
+      const t = ts[r];
+      let bucket = Math.floor(((t - tMin) / span) * TIME_BUCKETS);
+      if (bucket >= TIME_BUCKETS) bucket = TIME_BUCKETS - 1;
+      if (bucket < 0) bucket = 0;
+      const end = starts[r + 1];
+      for (let k = starts[r]; k < end; k += 1) {
+        if (!isInput[k]) continue;
+        const id = ids[k];
+        const tok = tokens[k];
+        bucketTotal[bucket] += tok;
+        totalTokens += tok;
+        if (hasLast[id]) {
+          bucketHit[bucket] += tok;
+          reuseTokens += tok;
+          const gap = t - lastTs[id];
+          let bin = 0;
+          while (bin < REUSE_GAP_BINS.length - 1 && gap >= REUSE_GAP_BINS[bin].max) bin += 1;
+          gapTokens[bin] += tok;
+          gapCount[bin] += 1;
+        }
+        lastTs[id] = t;
+        hasLast[id] = 1;
+      }
+    }
+    return buildTimeSeriesResult(tMin, tMax, span, dt, bucketTotal, bucketHit, gapTokens, gapCount, totalTokens, reuseTokens);
+  }
+
+  function timeSeriesFromRequests(trace) {
     const requests = Array.isArray(trace && trace.requests) ? trace.requests : [];
     if (!requests.length) return null;
     const order = [];
@@ -337,38 +710,7 @@
         lastTs.set(id, t);
       }
     }
-
-    const timeBuckets = [];
-    for (let i = 0; i < TIME_BUCKETS; i += 1) {
-      const total = bucketTotal[i];
-      const hit = bucketHit[i];
-      timeBuckets.push({
-        tStart: tMin + i * dt,
-        tEnd: tMin + (i + 1) * dt,
-        offset: i * dt,
-        totalTokens: total,
-        hitTokens: hit,
-        newTokens: total - hit,
-        hitRate: total ? hit / total : 0,
-        tokensPerSec: dt > 0 ? total / dt : 0,
-        newTokensPerSec: dt > 0 ? (total - hit) / dt : 0,
-      });
-    }
-    const reuseHistogram = REUSE_GAP_BINS.map((bin, i) => ({
-      label: bin.label,
-      tokens: gapTokens[i],
-      count: gapCount[i],
-      share: reuseTokens ? gapTokens[i] / reuseTokens : 0,
-    }));
-    return {
-      tMin,
-      tMax,
-      span,
-      bucketSeconds: dt,
-      timeBuckets,
-      reuseHistogram,
-      totals: { totalTokens, reuseTokens, newTokens: totalTokens - reuseTokens },
-    };
+    return buildTimeSeriesResult(tMin, tMax, span, dt, bucketTotal, bucketHit, gapTokens, gapCount, totalTokens, reuseTokens);
   }
 
   function normalizePreset(preset) {
@@ -514,49 +856,6 @@
     }));
   }
 
-  // Binary max-heap keyed by nextUse, used for O(log n) Belady/optimal eviction.
-  class MaxHeap {
-    constructor() {
-      this.items = [];
-    }
-    push(item) {
-      const items = this.items;
-      items.push(item);
-      let index = items.length - 1;
-      while (index > 0) {
-        const parent = (index - 1) >> 1;
-        if (items[parent].nextUse >= items[index].nextUse) break;
-        const tmp = items[parent];
-        items[parent] = items[index];
-        items[index] = tmp;
-        index = parent;
-      }
-    }
-    pop() {
-      const items = this.items;
-      if (!items.length) return null;
-      const top = items[0];
-      const last = items.pop();
-      if (items.length) {
-        items[0] = last;
-        let index = 0;
-        for (;;) {
-          const left = index * 2 + 1;
-          const right = left + 1;
-          let largest = index;
-          if (left < items.length && items[left].nextUse > items[largest].nextUse) largest = left;
-          if (right < items.length && items[right].nextUse > items[largest].nextUse) largest = right;
-          if (largest === index) break;
-          const tmp = items[largest];
-          items[largest] = items[index];
-          items[index] = tmp;
-          index = largest;
-        }
-      }
-      return top;
-    }
-  }
-
   // Flatten a trace into a typed-array event stream once, interning block ids
   // to integers. Input and output (append) blocks both populate the cache; only
   // input blocks count toward hit statistics. Reused across every capacity point
@@ -585,7 +884,7 @@
     });
     return {
       eventIds: Int32Array.from(eventIds),
-      eventTokens: Float64Array.from(eventTokens),
+      eventTokens: Int32Array.from(eventTokens),
       eventRequest: Int32Array.from(eventRequest),
       eventIsInput: Uint8Array.from(eventIsInput),
       requestCount: requests.length,
@@ -605,7 +904,7 @@
     const flat = trace && trace.__flat ? trace.__flat : flattenTrace(trace);
     const warmupRequests = planWarmupRequests(flat.requestCount, options);
     const length = flat.eventIds.length;
-    const nextInput = new Float64Array(length);
+    const nextInput = new Int32Array(length);
     const never = length + 1;
     const lastInput = new Int32Array(flat.uniqueBlocks).fill(-1);
     let totalMeasuredTokens = 0;
@@ -632,51 +931,133 @@
     };
   }
 
+  // Belady/optimal with bypass over interned ids. Block membership and the
+  // per-block {nextUse, version} ride on typed arrays (no Map), and the eviction
+  // heap is a struct-of-arrays binary max-heap (no per-push object). The heap
+  // pushes, pops, comparisons and lazy-versioned staleness checks are the exact
+  // same operations the object version ran, so the pop order — and therefore
+  // every hit count — is identical; only the allocation churn is gone.
+  //
+  // Bypass: when the cache is full, only admit the incoming block if it will be
+  // reused strictly sooner than the farthest-future cached block; otherwise leave
+  // the cache untouched (no point caching a block needed later than one we hold).
   function simulateOptimalPlan(plan, capacity) {
     if (!plan.eventIds.length || capacity <= 0) return emptyPlanResult("optimal", capacity, plan);
-    const cache = new Map();
-    const heap = new MaxHeap();
-    let hitTokens = 0;
-    function pushState(id, nextUse) {
-      const version = ((cache.get(id) && cache.get(id).version) || 0) + 1;
-      cache.set(id, { nextUse, version });
-      heap.push({ id, nextUse, version });
+    const eventIds = plan.eventIds;
+    const eventTokens = plan.eventTokens;
+    const eventIsInput = plan.eventIsInput;
+    const eventRequest = plan.eventRequest;
+    const nextInput = plan.nextInput;
+    const warmupRequests = plan.warmupRequests;
+    const n = plan.uniqueBlocks;
+
+    const present = new Uint8Array(n);
+    const stateNextUse = new Float64Array(n);
+    const stateVersion = new Int32Array(n);
+    let cacheSize = 0;
+
+    let heapCap = 1 << 12;
+    let heapId = new Int32Array(heapCap);
+    let heapNextUse = new Float64Array(heapCap);
+    let heapVersion = new Int32Array(heapCap);
+    let heapLen = 0;
+
+    function heapPush(id, nextUse, version) {
+      if (heapLen >= heapCap) {
+        const cap = heapCap * 2;
+        const grownId = new Int32Array(cap); grownId.set(heapId); heapId = grownId;
+        const grownNext = new Float64Array(cap); grownNext.set(heapNextUse); heapNextUse = grownNext;
+        const grownVersion = new Int32Array(cap); grownVersion.set(heapVersion); heapVersion = grownVersion;
+        heapCap = cap;
+      }
+      let index = heapLen;
+      heapId[index] = id;
+      heapNextUse[index] = nextUse;
+      heapVersion[index] = version;
+      heapLen += 1;
+      while (index > 0) {
+        const parent = (index - 1) >> 1;
+        if (heapNextUse[parent] >= heapNextUse[index]) break;
+        const ti = heapId[parent]; heapId[parent] = heapId[index]; heapId[index] = ti;
+        const tn = heapNextUse[parent]; heapNextUse[parent] = heapNextUse[index]; heapNextUse[index] = tn;
+        const tv = heapVersion[parent]; heapVersion[parent] = heapVersion[index]; heapVersion[index] = tv;
+        index = parent;
+      }
     }
-    // Belady with bypass: when the cache is full, only admit the incoming block
-    // if it will be reused strictly sooner than the farthest-future cached block;
-    // otherwise leave the cache untouched (no point caching a block that will be
-    // needed later than one we already hold). Returns true when room was made.
+
+    // Pop writes the former root into these before re-heapifying.
+    let topId = 0;
+    let topNextUse = 0;
+    let topVersion = 0;
+    function heapPop() {
+      topId = heapId[0];
+      topNextUse = heapNextUse[0];
+      topVersion = heapVersion[0];
+      heapLen -= 1;
+      if (heapLen > 0) {
+        heapId[0] = heapId[heapLen];
+        heapNextUse[0] = heapNextUse[heapLen];
+        heapVersion[0] = heapVersion[heapLen];
+        let index = 0;
+        for (;;) {
+          const left = index * 2 + 1;
+          const right = left + 1;
+          let largest = index;
+          if (left < heapLen && heapNextUse[left] > heapNextUse[largest]) largest = left;
+          if (right < heapLen && heapNextUse[right] > heapNextUse[largest]) largest = right;
+          if (largest === index) break;
+          const ti = heapId[largest]; heapId[largest] = heapId[index]; heapId[index] = ti;
+          const tn = heapNextUse[largest]; heapNextUse[largest] = heapNextUse[index]; heapNextUse[index] = tn;
+          const tv = heapVersion[largest]; heapVersion[largest] = heapVersion[index]; heapVersion[index] = tv;
+          index = largest;
+        }
+      }
+    }
+
+    function pushState(id, nextUse) {
+      const version = present[id] ? stateVersion[id] + 1 : 1;
+      if (!present[id]) {
+        present[id] = 1;
+        cacheSize += 1;
+      }
+      stateNextUse[id] = nextUse;
+      stateVersion[id] = version;
+      heapPush(id, nextUse, version);
+    }
+
     function evictForCandidate(candidateNext) {
       for (;;) {
-        const top = heap.pop();
-        if (!top) return true;
-        const current = cache.get(top.id);
-        if (!current || current.version !== top.version || current.nextUse !== top.nextUse) continue;
-        if (top.nextUse > candidateNext) {
-          cache.delete(top.id);
+        if (heapLen === 0) return true;
+        heapPop();
+        if (!present[topId] || stateVersion[topId] !== topVersion || stateNextUse[topId] !== topNextUse) continue;
+        if (topNextUse > candidateNext) {
+          present[topId] = 0;
+          cacheSize -= 1;
           return true;
         }
-        heap.push(top);
+        heapPush(topId, topNextUse, topVersion);
         return false;
       }
     }
-    for (let index = 0; index < plan.eventIds.length; index += 1) {
-      const id = plan.eventIds[index];
-      const measured = plan.eventIsInput[index] && plan.eventRequest[index] >= plan.warmupRequests;
-      const hit = cache.has(id);
-      if (measured && hit) hitTokens += plan.eventTokens[index];
+
+    let hitTokens = 0;
+    for (let index = 0; index < eventIds.length; index += 1) {
+      const id = eventIds[index];
+      const hit = present[id] === 1;
+      if (hit && eventIsInput[index] && eventRequest[index] >= warmupRequests) hitTokens += eventTokens[index];
       if (hit) {
-        pushState(id, plan.nextInput[index]);
-      } else if (cache.size < capacity) {
-        pushState(id, plan.nextInput[index]);
-      } else if (evictForCandidate(plan.nextInput[index])) {
-        pushState(id, plan.nextInput[index]);
+        pushState(id, nextInput[index]);
+      } else if (cacheSize < capacity) {
+        pushState(id, nextInput[index]);
+      } else if (evictForCandidate(nextInput[index])) {
+        pushState(id, nextInput[index]);
       }
     }
+
     return {
       policy: "optimal",
       cacheBlocks: capacity,
-      warmupRequests: plan.warmupRequests,
+      warmupRequests,
       hitTokens,
       totalTokens: plan.totalMeasuredTokens,
       hitRate: plan.totalMeasuredTokens ? hitTokens / plan.totalMeasuredTokens : 0,
@@ -894,6 +1275,387 @@
       sweep.warmupRequests = c.warmupRequests;
     }
     return sweep;
+  }
+
+  // --- Parallel sweep decomposition ------------------------------------------
+  // sweepCapacity does three separable things: (1) parse+plan the trace, which
+  // is model-independent; (2) simulate each (policy, cacheBlocks), which is also
+  // model-independent — the model only picks which cacheBlocks each GiB maps to;
+  // (3) assemble the curve, which is cheap. Splitting them lets a worker pool run
+  // the (policy, cacheBlocks) sims in parallel and lets the main thread cache the
+  // plan + per-(policy, cacheBlocks) results so changing model/precision reuses
+  // everything except the cheap GiB→cacheBlocks remap. Each piece calls the exact
+  // same simulatePlanPolicy / buildExecutionPlan as sweepCapacity, so the curve
+  // is byte-identical to the single-threaded path.
+
+  function extractPlanBuffers(plan) {
+    return {
+      buffers: {
+        eventIds: plan.eventIds,
+        eventTokens: plan.eventTokens,
+        eventRequest: plan.eventRequest,
+        eventIsInput: plan.eventIsInput,
+        nextInput: plan.nextInput,
+      },
+      scalars: {
+        requestCount: plan.requestCount,
+        uniqueBlocks: plan.uniqueBlocks,
+        warmupRequests: plan.warmupRequests,
+        totalMeasuredTokens: plan.totalMeasuredTokens,
+      },
+    };
+  }
+
+  function planFromBuffers(payload) {
+    return Object.assign({}, payload.buffers, payload.scalars);
+  }
+
+  // Model-independent analysis of a trace: the execution plan (as transferable
+  // typed-array buffers), the infinite-cache ceiling (one LRU pass at full
+  // capacity, exactly as sweepCapacity computes it), the temporal stats, and a
+  // slim trace for the UI. Cached per trace so model/precision changes skip it.
+  function analyzeTrace(trace, options) {
+    const opts = options || {};
+    const plan = buildExecutionPlan(trace, { warmupFraction: opts.warmupFraction });
+    const ceilingRaw = simulatePlanPolicy(plan, Math.max(plan.uniqueBlocks, 1), "lru");
+    const ceiling = {
+      hitTokens: ceilingRaw.hitTokens,
+      totalTokens: ceilingRaw.totalTokens,
+      hitRate: ceilingRaw.hitRate,
+      warmupRequests: ceilingRaw.warmupRequests,
+    };
+    let timeStats = null;
+    try {
+      timeStats = computeTimeSeries(trace);
+    } catch (error) {
+      timeStats = null;
+    }
+    const summary = trace.summary || {};
+    const meta = {
+      requestCount: plan.requestCount,
+      eventCount: plan.eventIds.length,
+      uniqueBlocks: plan.uniqueBlocks,
+      warmupRequests: plan.warmupRequests,
+      totalMeasuredTokens: plan.totalMeasuredTokens,
+      blockSize: trace.blockSize,
+      summary,
+      slimTrace: {
+        presetId: trace.presetId,
+        presetLabel: trace.presetLabel,
+        sourceKind: trace.sourceKind,
+        blockSize: trace.blockSize,
+        sourceBlockSizeNote: trace.sourceBlockSizeNote,
+        summary,
+        requestCount: Array.isArray(trace.requests) ? trace.requests.length : summary.requests || plan.requestCount,
+      },
+    };
+    return { plan, planBuffers: extractPlanBuffers(plan), meta, ceiling, timeStats };
+  }
+
+  function estimateTokensFromMeta(meta, model) {
+    const summary = (meta && meta.summary) || {};
+    if (Number.isFinite(Number(summary.averageInputTokens))) {
+      return toPositiveInteger(summary.averageInputTokens, model.default_tokens || 4096);
+    }
+    return toPositiveInteger(model.default_tokens || 4096, 4096);
+  }
+
+  // The model/precision-dependent step: map every GiB point to a cache-block
+  // capacity, then list the distinct (policy, cacheBlocks) sims actually needed
+  // (skipping cacheBlocks<=0 and cacheBlocks>=uniqueBlocks, which the ceiling
+  // covers). Mirrors sweepCapacity's bytesPerBlock + capacity math exactly.
+  function planSweepTasks(meta, model, settings) {
+    const opts = settings || {};
+    const blockSize = toPositiveInteger(opts.blockSize, meta.blockSize || DEFAULT_BLOCK_SIZE);
+    const estimateTokens = estimateTokensFromMeta(meta, model);
+    const bytesPerToken = estimateBytesPerToken(model, Object.assign({}, opts, { estimateTokens }));
+    const bytesPerBlock = bytesPerToken * blockSize;
+    const policies = opts.policies || POLICIES;
+    const capValues = capacityValues(opts);
+    const uniqueBlocks = meta.uniqueBlocks;
+    const points = capValues.map((gib) => ({ gib, cacheBlocks: cacheBlocksForGiB(gib, bytesPerBlock) }));
+    const seen = new Set();
+    const tasks = [];
+    points.forEach(({ cacheBlocks }) => {
+      if (cacheBlocks <= 0) return;
+      if (uniqueBlocks > 0 && cacheBlocks >= uniqueBlocks) return;
+      policies.forEach((policy) => {
+        const key = `${policy}|${cacheBlocks}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        tasks.push({ policy, cacheBlocks });
+      });
+    });
+    return { blockSize, bytesPerToken, bytesPerBlock, policies, points, tasks };
+  }
+
+  // Build the final sweep object from a planSweepTasks() result, the per-policy
+  // ceiling, and a lookup into already-computed sim results. Field-for-field
+  // identical to sweepCapacity's output.
+  function assembleSweep(planned, meta, settings, simLookup, ceiling) {
+    const uniqueBlocks = meta.uniqueBlocks;
+    const points = planned.points.map(({ gib, cacheBlocks }) => {
+      const results = {};
+      planned.policies.forEach((policy) => {
+        if (uniqueBlocks > 0 && cacheBlocks >= uniqueBlocks) {
+          results[policy] = {
+            policy,
+            cacheBlocks,
+            warmupRequests: ceiling.warmupRequests,
+            hitTokens: ceiling.hitTokens,
+            totalTokens: ceiling.totalTokens,
+            hitRate: ceiling.hitRate,
+          };
+        } else if (cacheBlocks <= 0) {
+          results[policy] = {
+            policy,
+            cacheBlocks,
+            warmupRequests: meta.warmupRequests,
+            hitTokens: 0,
+            totalTokens: meta.totalMeasuredTokens,
+            hitRate: 0,
+          };
+        } else {
+          results[policy] = simLookup(policy, cacheBlocks);
+        }
+      });
+      return { gib, cacheBlocks, results };
+    });
+    const sweep = {
+      blockSize: planned.blockSize,
+      bytesPerToken: planned.bytesPerToken,
+      bytesPerBlock: planned.bytesPerBlock,
+      points,
+      policies: planned.policies,
+    };
+    if (settings && settings.computeCeiling) {
+      sweep.reuseCeiling = ceiling.hitRate;
+      sweep.warmupRequests = ceiling.warmupRequests;
+    }
+    return sweep;
+  }
+
+  // Worker-pool engine. One pool of persistent workers per lab mount. A job:
+  //   1. analyze the trace once (cached per trace key) -> plan buffers + ceiling,
+  //   2. fan the not-yet-cached (policy, cacheBlocks) sims across the pool,
+  //   3. assemble the curve on the main thread.
+  // Jobs are serialized through `tail` so a superseding job waits for the prior
+  // one to drain (cancellation makes that wait ~one task), which keeps each
+  // worker's single in-flight request unambiguous. The plan is copied to a worker
+  // only the first time that worker sees a given trace key.
+  function createLabEngine(options) {
+    const opts = options || {};
+    const createWorker = opts.createWorker || function () { return new Worker(opts.workerUrl); };
+    const navConcurrency =
+      typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+    // Default to half the logical cores (capped at 32) — leaves headroom for the
+    // main thread / other tabs while using real parallelism on big machines.
+    const poolSize = Math.max(1, Math.min(32, opts.poolSize || Math.floor(navConcurrency / 2) || 1));
+    const urls = { calculatorScriptUrl: opts.calculatorUrl, labScriptUrl: opts.labUrl };
+    const analysisCache = new Map();
+    const simMemo = new Map();
+    const MAX_TRACES = 4;
+    let pool = null;
+    let tail = Promise.resolve();
+    // Set for the duration of a job so worker "progress" messages (parse phase)
+    // can be forwarded to the current job's onProgress.
+    let activeOnProgress = null;
+
+    function ensurePool() {
+      if (pool) return pool;
+      pool = [];
+      for (let i = 0; i < poolSize; i += 1) {
+        const entry = { worker: createWorker(), busy: false, traceKey: null, resolve: null, reject: null };
+        entry.worker.onmessage = function (event) {
+          const data = (event && event.data) || {};
+          if (data.type === "progress") {
+            if (activeOnProgress) activeOnProgress(data);
+            return;
+          }
+          const resolve = entry.resolve;
+          const reject = entry.reject;
+          entry.resolve = null;
+          entry.reject = null;
+          entry.busy = false;
+          if (data.type === "error") {
+            if (reject) reject(new Error(data.error || "worker error"));
+          } else if (resolve) {
+            resolve(data);
+          }
+        };
+        entry.worker.onerror = function (event) {
+          const reject = entry.reject;
+          entry.resolve = null;
+          entry.reject = null;
+          entry.busy = false;
+          entry.traceKey = null;
+          if (reject) reject(new Error((event && event.message) || "worker error"));
+        };
+        pool.push(entry);
+      }
+      return pool;
+    }
+
+    function request(entry, message) {
+      return new Promise(function (resolve, reject) {
+        entry.busy = true;
+        entry.resolve = resolve;
+        entry.reject = reject;
+        entry.worker.postMessage(message);
+      });
+    }
+
+    function rememberAnalysis(key, analysis) {
+      if (analysisCache.has(key)) analysisCache.delete(key);
+      analysisCache.set(key, analysis);
+      if (!simMemo.has(key)) simMemo.set(key, new Map());
+      while (analysisCache.size > MAX_TRACES) {
+        const oldest = analysisCache.keys().next().value;
+        analysisCache.delete(oldest);
+        simMemo.delete(oldest);
+      }
+    }
+
+    function traceKeyFor(input) {
+      const settings = input.settings || {};
+      const wf = settings.warmupFraction;
+      const cap = (input.uploadOptions && input.uploadOptions.maxEvents) || "";
+      if (input.uploadFile) {
+        const file = input.uploadFile;
+        const uploadOptions = input.uploadOptions || {};
+        return `upf|${file.name}|${file.size}|${file.lastModified}|bs=${uploadOptions.blockSize || ""}|cap=${cap}|wf=${wf}`;
+      }
+      if (input.uploadText != null) {
+        const uploadOptions = input.uploadOptions || {};
+        return `up|${uploadOptions.label || ""}|${input.uploadText.length}|bs=${uploadOptions.blockSize || ""}|cap=${cap}|wf=${wf}`;
+      }
+      return `gen|${input.preset && input.preset.id}|${createCacheKey(input.params || {})}|seed=${input.seed || DEFAULT_SEED}|wf=${wf}`;
+    }
+
+    function run(input, onProgress) {
+      let cancelled = false;
+      const previous = tail;
+      const job = (async function () {
+        await previous.catch(function () {});
+        if (cancelled) throw new Error("cancelled");
+        ensurePool();
+        const key = traceKeyFor(input);
+        let analysis = analysisCache.get(key);
+        if (!analysis) {
+          activeOnProgress = (data) => {
+            if (data && data.phase === "parse" && typeof onProgress === "function") {
+              onProgress(data.bytes || 0, data.total || 1);
+            }
+          };
+          let resp;
+          try {
+            resp = await request(
+              pool[0],
+              Object.assign(
+                {
+                  type: "analyze",
+                  traceKey: key,
+                  uploadText: input.uploadText,
+                  uploadFile: input.uploadFile,
+                  gzip: input.gzip,
+                  fileSize: input.uploadFile ? input.uploadFile.size : undefined,
+                  maxEvents: input.uploadOptions && input.uploadOptions.maxEvents,
+                  uploadOptions: input.uploadOptions,
+                  preset: input.preset,
+                  params: input.params,
+                  seed: input.seed,
+                  warmupFraction: (input.settings || {}).warmupFraction,
+                },
+                urls,
+              ),
+            );
+          } finally {
+            activeOnProgress = null;
+          }
+          pool[0].traceKey = key;
+          analysis = { planBuffers: resp.planBuffers, meta: resp.meta, ceiling: resp.ceiling, timeStats: resp.timeStats };
+          rememberAnalysis(key, analysis);
+        }
+        if (cancelled) throw new Error("cancelled");
+        const planned = planSweepTasks(analysis.meta, input.model, input.settings || {});
+        let memo = simMemo.get(key);
+        if (!memo) {
+          memo = new Map();
+          simMemo.set(key, memo);
+        }
+        const todo = planned.tasks.filter((task) => !memo.has(`${task.policy}|${task.cacheBlocks}`));
+        const total = planned.tasks.length;
+        let completed = total - todo.length;
+        if (typeof onProgress === "function") onProgress(completed, Math.max(total, 1));
+        // Fan out across as many workers as a plan-copy memory budget allows.
+        // pool[0] already holds the plan (from analyze, no copy); each extra
+        // worker costs ~17 B/event, so a huge plan collapses toward one worker
+        // while a small plan uses the whole pool for the speedup.
+        const planCopyBytes = analysis.meta.eventCount * PLAN_BYTES_PER_EVENT;
+        const maxWorkers = Math.max(
+          1,
+          Math.min(pool.length, Math.floor(PLAN_COPY_BUDGET_BYTES / Math.max(planCopyBytes, 1)) + 1),
+        );
+        const simWorkers = pool.slice(0, maxWorkers);
+        let next = 0;
+        let aborted = false;
+        async function workerLoop(entry) {
+          for (;;) {
+            if (cancelled || aborted) return;
+            const taskIndex = next;
+            next += 1;
+            if (taskIndex >= todo.length) return;
+            const task = todo[taskIndex];
+            const message = Object.assign(
+              { type: "simulate", traceKey: key, policy: task.policy, cacheBlocks: task.cacheBlocks },
+              urls,
+            );
+            if (entry.traceKey !== key) {
+              message.plan = analysis.planBuffers;
+              entry.traceKey = key;
+            }
+            let resp;
+            try {
+              resp = await request(entry, message);
+            } catch (error) {
+              aborted = true;
+              throw error;
+            }
+            if (!cancelled && resp && resp.result) {
+              memo.set(`${resp.result.policy}|${resp.result.cacheBlocks}`, resp.result);
+              completed += 1;
+              if (typeof onProgress === "function") onProgress(completed, Math.max(total, 1));
+            }
+          }
+        }
+        await Promise.all(simWorkers.map(workerLoop));
+        if (cancelled) throw new Error("cancelled");
+        const sweep = assembleSweep(
+          planned,
+          analysis.meta,
+          input.settings || {},
+          (policy, cacheBlocks) => memo.get(`${policy}|${cacheBlocks}`),
+          analysis.ceiling,
+        );
+        return {
+          jobId: input.jobId,
+          cacheKey: input.cacheKey,
+          preset: input.preset || { id: analysis.meta.slimTrace.presetId, label: analysis.meta.slimTrace.presetLabel },
+          trace: analysis.meta.slimTrace,
+          sweep,
+          timeStats: analysis.timeStats,
+        };
+      })();
+      tail = job.catch(function () {});
+      return {
+        promise: job,
+        cancel() {
+          cancelled = true;
+        },
+      };
+    }
+
+    return { run };
   }
 
   function stableValue(value) {
@@ -1129,6 +1891,18 @@
     return `${(value / 3600).toFixed(1)}h`;
   }
 
+  // Epoch seconds -> human clock; tolerant of ms-scale timestamps and junk.
+  function formatClock(epochSeconds) {
+    let value = Number(epochSeconds);
+    if (!Number.isFinite(value) || value <= 0) return "";
+    if (value > 1e12) value /= 1000; // tolerate millisecond timestamps
+    try {
+      return new Date(value * 1000).toLocaleString();
+    } catch (error) {
+      return "";
+    }
+  }
+
   function formatTokensPerSec(tps) {
     const value = Number(tps);
     if (!Number.isFinite(value)) return "—";
@@ -1179,6 +1953,7 @@
   function startSyncJob(input, onProgress) {
     let timer = null;
     let cancelled = false;
+    let preParsedTrace = null;
     const promise = new Promise((resolve, reject) => {
       let trace = null;
       let simulationTrace = null;
@@ -1191,11 +1966,17 @@
         if (cancelled) return;
         try {
           if (!trace) {
-            trace =
-              input.uploadText != null
+            trace = preParsedTrace
+              ? preParsedTrace
+              : input.uploadText != null
                 ? parseUploadedTrace(input.uploadText, input.uploadOptions || {})
                 : generateTrace(input.preset, input.params, input.seed || DEFAULT_SEED);
-            simulationTrace = Object.assign({}, trace, { normalizedRequests: normalizeRequests(trace) });
+            // Uploaded traces already carry an interned __flat plan, so
+            // buildExecutionPlan reuses it directly — no need to materialize and
+            // re-normalize a requests array the simulator would never read.
+            simulationTrace = trace.__flat
+              ? trace
+              : Object.assign({}, trace, { normalizedRequests: normalizeRequests(trace) });
             const blockSize = toPositiveInteger(input.settings && input.settings.blockSize, trace.blockSize || DEFAULT_BLOCK_SIZE);
             const accountingSettings = Object.assign({}, input.settings || {}, { estimateTokens: traceEstimateTokens(trace, input.model) });
             const bytesPerToken = estimateBytesPerToken(input.model, accountingSettings);
@@ -1259,7 +2040,22 @@
         }
       }
 
-      timer = setTimeout(step, 0);
+      // No-Worker fallback for a File upload: stream-parse it (async, on the main
+      // thread) before the stepwise sweep begins. Rare — Workers are ~universal.
+      if (input.uploadFile && typeof createTraceTextStream === "function") {
+        parseUploadedTraceStreaming(
+          createTraceTextStream(input.uploadFile, !!input.gzip, null),
+          Object.assign({}, input.uploadOptions || {}),
+        )
+          .then((parsed) => {
+            if (cancelled) return;
+            preParsedTrace = parsed;
+            timer = setTimeout(step, 0);
+          })
+          .catch(reject);
+      } else {
+        timer = setTimeout(step, 0);
+      }
     });
     return {
       promise,
@@ -1360,6 +2156,9 @@
       ["Warmup skipped", formatInteger(warmupRequests)],
       ["Avg input tokens", formatNumber(averageInputTokens, 0)],
     ];
+    if (Number.isFinite(Number(summary.timeSpanSeconds)) && Number(summary.timeSpanSeconds) > 0) {
+      metrics.push(["Loaded time span", formatDuration(Number(summary.timeSpanSeconds))]);
+    }
     if (Number.isFinite(Number(summary.uniqueBlocks))) metrics.push(["Unique blocks", formatInteger(summary.uniqueBlocks)]);
     if (Number.isFinite(Number(sweep.reuseCeiling))) metrics.push(["Hit rate ceiling", formatPercent(Number(sweep.reuseCeiling))]);
     if (Number.isFinite(Number(sweep.blockSize || trace.blockSize))) metrics.push(["Native block size", `${formatInteger(sweep.blockSize || trace.blockSize)} tokens`]);
@@ -1735,10 +2534,20 @@
       isUpload && (summary.skipped || summary.parseErrors)
         ? ` Skipped ${formatInteger((summary.skipped || 0) + (summary.parseErrors || 0))} unparseable/empty line(s).`
         : "";
+    const spanNote =
+      isUpload && Number.isFinite(Number(summary.timeSpanSeconds)) && Number(summary.timeSpanSeconds) > 0
+        ? ` The loaded requests span ${formatDuration(Number(summary.timeSpanSeconds))}${
+            formatClock(summary.tStart) ? ` (${formatClock(summary.tStart)} – ${formatClock(summary.tEnd)})` : ""
+          }.`
+        : "";
+    const cappedNote =
+      isUpload && summary.capped
+        ? ` Trace too large to fully load in-browser: analyzed the first ${formatInteger(summary.requests || 0)} request(s) (${formatInteger((summary.uniqueBlocks || 0))} unique blocks). For the complete curve, run the offline precompute pipeline.`
+        : "";
     const modeNote = isPrecomputed
       ? "This chart uses offline precomputed curves from a normalized real trace; the browser does not replay the full trace."
       : isUpload
-        ? `Computed live in your browser from your uploaded trace; the file never leaves your device.${skippedNote}`
+        ? `Computed live in your browser from your uploaded trace; the file never leaves your device.${spanNote}${skippedNote}${cappedNote}`
         : "Deterministic simulation converts the selected preset into block requests, skips the warmup window, and reports prefill input-token hits.";
     const identityNote =
       sourceKind === "agent_text"
@@ -1784,6 +2593,13 @@
     const defaults = (data.lab && data.lab.simulation_defaults) || {};
     const metadata = (data.lab && data.lab.metadata) || {};
     const resultCache = new Map();
+    // Persistent worker pool + plan/result cache. Created once per mount; spawns
+    // its workers lazily on the first compute. Null when Workers are unavailable
+    // (then startJob falls back to a single worker, then to the main thread).
+    const labEngine =
+      runtimeOptions.workerUrl && runtimeOptions.calculatorUrl && runtimeOptions.labUrl && typeof Worker === "function"
+        ? createLabEngine(runtimeOptions)
+        : null;
     let debounceTimer = null;
     let latestJobId = 0;
     let activeJob = null;
@@ -1833,17 +2649,25 @@
     }
 
     function detectBlockSize(text) {
-      const lines = String(text || "").split(/\r?\n/);
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i].trim();
+      // Inspect only the first non-empty line — scanning it via indexOf avoids
+      // splitting the whole (possibly huge) file on the main thread just to peek
+      // at one block_size field.
+      const source = String(text || "");
+      const len = source.length;
+      let pos = 0;
+      while (pos < len) {
+        let newline = source.indexOf("\n", pos);
+        if (newline < 0) newline = len;
+        const line = source.slice(pos, newline).trim();
+        pos = newline + 1;
         if (!line) continue;
         try {
           const record = JSON.parse(line);
           if (record && Number(record.block_size) > 0) return Math.floor(Number(record.block_size));
         } catch (error) {
-          // keep scanning until the first parseable record
+          // first non-empty line was not valid JSON; stop scanning
         }
-        break;
+        return null;
       }
       return null;
     }
@@ -1880,14 +2704,49 @@
       inputs.preset.value = UPLOAD_PRESET_ID;
     }
 
-    function loadUploadText(text, fileName) {
-      const label = fileName || "Uploaded trace";
-      const detected = detectBlockSize(text);
+    function formatFileSize(bytes) {
+      const value = Number(bytes) || 0;
+      if (value >= 1e9) return `${(value / 1e9).toFixed(1)} GB`;
+      if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e7 ? 0 : 1)} MB`;
+      return `${Math.max(1, Math.round(value / 1e3))} KB`;
+    }
+
+    // Read just the head (decompressing gzip if needed) to detect the source
+    // block size from the first record — without touching the rest of the file.
+    async function detectBlockSizeFromFile(file, gzip) {
+      try {
+        let stream = file.slice(0, 1 << 20).stream();
+        if (gzip && typeof DecompressionStream === "function") {
+          stream = stream.pipeThrough(new DecompressionStream("gzip"));
+        }
+        const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            buffer += next.value || "";
+            if (buffer.indexOf("\n") >= 0 || buffer.length > 1 << 20) break;
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        return detectBlockSize(buffer);
+      } catch (error) {
+        return null;
+      }
+    }
+
+    // Keep the File itself (never read it into a string on the main thread); the
+    // worker streams + gzip-decompresses + parses it incrementally.
+    function loadUploadFile(file, isGzip, detected) {
+      const label = file.name || "Uploaded trace";
       uploadState = {
-        text,
+        file,
+        isGzip,
         fileName: label,
         detectedBlockSize: detected,
-        token: `${text.length}:${label}`,
+        token: `${file.size}:${file.lastModified}:${label}`,
         preset: { id: UPLOAD_PRESET_ID, label, summary: "", sources: [], defaults: {} },
       };
       if (uploadBlockSizeInput) {
@@ -1899,7 +2758,7 @@
       populateModels(inputs.model.value);
       syncModelControls();
       syncTraceHelp();
-      setUploadStatus(`Loaded ${label}`);
+      setUploadStatus(`Loaded ${label} (${formatFileSize(file.size)}${isGzip ? ", gzip" : ""})`);
       scheduleUpdate(0);
     }
 
@@ -1924,11 +2783,9 @@
 
     function readUploadFile(file) {
       if (!file) return;
-      setUploadStatus(`Reading ${file.name}…`);
-      const reader = new FileReader();
-      reader.onload = () => loadUploadText(String(reader.result || ""), file.name);
-      reader.onerror = () => setUploadStatus("Failed to read file");
-      reader.readAsText(file);
+      const isGzip = /\.gz$/i.test(file.name || "");
+      setUploadStatus(`Reading ${file.name} (${formatFileSize(file.size)})…`);
+      detectBlockSizeFromFile(file, isGzip).then((detected) => loadUploadFile(file, isGzip, detected));
     }
 
     function syncTraceHelp() {
@@ -2044,16 +2901,9 @@
       };
     }
 
-    function startJob(input, onProgress) {
-      const canUseWorker =
-        runtimeOptions.workerUrl &&
-        runtimeOptions.calculatorUrl &&
-        runtimeOptions.labUrl &&
-        typeof Worker === "function";
-      if (!canUseWorker) {
-        root.dataset.computeMode = "fallback";
-        return startSyncJob(input, onProgress);
-      }
+    // Single Web Worker with a transparent main-thread retry. Used as the
+    // fallback when the pool is unavailable or fails mid-job.
+    function startWorkerJobWithSyncFallback(input, onProgress) {
       root.dataset.computeMode = "worker";
       let workerJob = null;
       try {
@@ -2086,6 +2936,44 @@
       };
     }
 
+    function startJob(input, onProgress) {
+      const canUseWorker =
+        runtimeOptions.workerUrl &&
+        runtimeOptions.calculatorUrl &&
+        runtimeOptions.labUrl &&
+        typeof Worker === "function";
+      if (!canUseWorker) {
+        root.dataset.computeMode = "fallback";
+        return startSyncJob(input, onProgress);
+      }
+      if (!labEngine) {
+        return startWorkerJobWithSyncFallback(input, onProgress);
+      }
+      // Pool path. A cancelled job rejects with "cancelled" and is ignored by the
+      // latest-job guard (no fallback). A genuine pool failure falls back to the
+      // single-worker path, which itself falls back to the main thread.
+      root.dataset.computeMode = "pool";
+      let cancelled = false;
+      let fallbackJob = null;
+      const engineJob = labEngine.run(input, onProgress);
+      const promise = engineJob.promise.catch((error) => {
+        if (cancelled) throw error;
+        if (typeof console !== "undefined") {
+          console.warn("KV Cache Lab pool failed; retrying on a single worker.", error && error.message);
+        }
+        fallbackJob = startWorkerJobWithSyncFallback(input, onProgress);
+        return fallbackJob.promise;
+      });
+      return {
+        promise,
+        cancel() {
+          cancelled = true;
+          engineJob.cancel();
+          if (fallbackJob) fallbackJob.cancel();
+        },
+      };
+    }
+
     function applyResult(result, fromCache) {
       hideProgress();
       renderResults(root, result.preset || selectedPreset(), result.trace, result.sweep, metadata);
@@ -2104,7 +2992,8 @@
       const model = selectedModel();
       const blockSize = currentUploadBlockSize();
       const settings = Object.assign(readSettings(blockSize), { computeCeiling: true });
-      const cacheKey = `upload:${uploadState.token}|bs=${blockSize}|${modelSweepKey(model, settings)}`;
+      const maxEvents = UPLOAD_MAX_EVENTS;
+      const cacheKey = `upload:${uploadState.token}|bs=${blockSize}|cap=${maxEvents}|${modelSweepKey(model, settings)}`;
       const jobId = latestJobId + 1;
       latestJobId = jobId;
       if (activeJob) {
@@ -2125,8 +3014,9 @@
           preset,
           model,
           settings,
-          uploadText: uploadState.text,
-          uploadOptions: { blockSize, sourceId: "upload", label: uploadState.fileName },
+          uploadFile: uploadState.file,
+          gzip: uploadState.isGzip,
+          uploadOptions: { blockSize, sourceId: "upload", label: uploadState.fileName, maxEvents },
         },
         (completed, total) => {
           if (jobId === latestJobId) setProgress(completed, total);
@@ -2341,20 +3231,30 @@
     DEFAULT_CAPACITY_GIB_VALUES,
     POLICY_LABELS,
     UPLOAD_PRESET_ID,
+    analyzeTrace,
+    assembleSweep,
     blockTokens,
+    buildExecutionPlan,
     cacheBlocksForGiB,
     computeTimeSeries,
     createCacheKey,
+    createLabEngine,
     estimateBytesPerToken,
+    extractPlanBuffers,
     generateTrace,
     infiniteCacheReuse,
     mount,
     modelSweepKey,
     namespacedBlocks,
     normalizeMooncakeRecord,
+    createTraceTextStream,
     parseUploadedTrace,
+    parseUploadedTraceStreaming,
+    planFromBuffers,
+    planSweepTasks,
     precomputedResultFor,
     runLabComputation,
+    simulatePlanPolicy,
     simulatePolicy,
     shouldApplyJobResult,
     sweepCapacity,

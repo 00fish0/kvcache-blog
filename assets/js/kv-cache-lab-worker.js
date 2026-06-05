@@ -31,15 +31,36 @@
     };
   }
 
-  function runWorkerJob(message, onProgress) {
+  // Turn a job message into a trace. A File is stream-parsed (gzip-decompressed
+  // on the fly) so multi-GB / .gz uploads never materialize as one string;
+  // legacy uploadText and synthetic presets stay supported.
+  async function parseTraceFromMessage(lab, message, onParseProgress) {
+    if (message.uploadFile) {
+      let onBytes = null;
+      if (onParseProgress) {
+        let seen = 0;
+        onBytes = (n) => {
+          seen += n;
+          onParseProgress(seen, message.fileSize || 0);
+        };
+      }
+      const stream = lab.createTraceTextStream(message.uploadFile, !!message.gzip, onBytes);
+      const opts = Object.assign({}, message.uploadOptions || {});
+      if (message.maxEvents) opts.maxEvents = message.maxEvents;
+      return lab.parseUploadedTraceStreaming(stream, opts);
+    }
+    if (message.uploadText != null) {
+      return lab.parseUploadedTrace(message.uploadText, message.uploadOptions || {});
+    }
+    return lab.generateTrace(message.preset, message.params, message.seed);
+  }
+
+  async function runWorkerJob(message, onProgress) {
     ensureBrowserScripts(message || {});
     const lab = labModule();
     let trace;
     try {
-      trace =
-        message.uploadText != null
-          ? lab.parseUploadedTrace(message.uploadText, message.uploadOptions || {})
-          : lab.generateTrace(message.preset, message.params, message.seed);
+      trace = await parseTraceFromMessage(lab, message);
     } catch (error) {
       throw new Error(`parse: ${(error && error.message) || error}`);
     }
@@ -65,12 +86,56 @@
     };
   }
 
-  function handleMessage(message, postResult) {
-    if (!message || message.type !== "run") return;
+  // Per-worker plan cache for the pool protocol: the plan is shipped once per
+  // trace key, then reused across every simulate task that worker is given.
+  let cachedPlan = null;
+  let cachedTraceKey = null;
+
+  async function handleMessage(message, postResult) {
+    if (!message) return;
     try {
-      const onProgress = (completed, total) =>
-        postResult({ type: "progress", jobId: message.jobId, completed, total });
-      postResult({ type: "result", jobId: message.jobId, result: runWorkerJob(message, onProgress) });
+      ensureBrowserScripts(message);
+      const lab = labModule();
+      if (message.type === "run") {
+        const onProgress = (completed, total) =>
+          postResult({ type: "progress", jobId: message.jobId, completed, total });
+        postResult({ type: "result", jobId: message.jobId, result: await runWorkerJob(message, onProgress) });
+        return;
+      }
+      if (message.type === "analyze") {
+        const onParseProgress = (bytes, total) =>
+          postResult({ type: "progress", jobId: message.jobId, phase: "parse", bytes, total });
+        const trace = await parseTraceFromMessage(lab, message, onParseProgress);
+        const analysis = lab.analyzeTrace(trace, { warmupFraction: message.warmupFraction });
+        cachedPlan = analysis.plan;
+        cachedTraceKey = message.traceKey;
+        postResult({
+          type: "analyzed",
+          jobId: message.jobId,
+          traceKey: message.traceKey,
+          planBuffers: analysis.planBuffers,
+          meta: analysis.meta,
+          ceiling: analysis.ceiling,
+          timeStats: analysis.timeStats,
+        });
+        return;
+      }
+      if (message.type === "simulate") {
+        if (message.plan) {
+          cachedPlan = lab.planFromBuffers(message.plan);
+          cachedTraceKey = message.traceKey;
+        }
+        if (!cachedPlan || cachedTraceKey !== message.traceKey) {
+          postResult({ type: "error", jobId: message.jobId, error: "plan-miss" });
+          return;
+        }
+        postResult({
+          type: "simulated",
+          jobId: message.jobId,
+          result: lab.simulatePlanPolicy(cachedPlan, message.cacheBlocks, message.policy),
+        });
+        return;
+      }
     } catch (error) {
       postResult({
         type: "error",

@@ -31,8 +31,8 @@
       <div class="kv-lab-field">
         <span>Or upload a trace</span>
         <label class="kv-lab-upload-zone" data-lab-upload-zone>
-          <input class="kv-lab-upload-input" data-lab-upload-input type="file" accept=".jsonl,.json,.txt,.ndjson">
-          <span class="kv-lab-upload-hint">Drop a Mooncake-schema JSONL file here, or click to choose. Each line: <code>{"hash_ids":[…],"input_length":N}</code>. Computed locally — nothing is uploaded.</span>
+          <input class="kv-lab-upload-input" data-lab-upload-input type="file" accept=".jsonl,.json,.txt,.ndjson,.gz,.gzip">
+          <span class="kv-lab-upload-hint">Drop a Mooncake-schema JSONL (or <code>.jsonl.gz</code>) file here, or click to choose. Each line: <code>{"hash_ids":[…],"input_length":N}</code>. Streamed &amp; computed locally — nothing is uploaded. Very large traces are truncated to fit in memory.</span>
         </label>
         <div class="kv-lab-upload-meta">
           <label class="kv-lab-upload-blocksize">
