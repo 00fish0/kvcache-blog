@@ -24,6 +24,9 @@
   const UPLOAD_MAX_EVENTS = 40000000;
   const PLAN_BYTES_PER_EVENT = 17;
   const PLAN_COPY_BUDGET_BYTES = 1600000000;
+  // Above this estimated decompressed size, route uploads to the WASM trace
+  // processor (full load, no truncation) instead of the JS pool (which caps).
+  const WASM_MIN_DECOMPRESSED_BYTES = 500000000;
   const UPLOAD_PRESET_ID = "__upload__";
   const DEFAULT_REQUESTS = 4000;
   const DEFAULT_CAPACITY_GIB_VALUES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -1540,6 +1543,51 @@
         if (cancelled) throw new Error("cancelled");
         ensurePool();
         const key = traceKeyFor(input);
+
+        // WASM path: one worker streams the whole (gzip) file into the Rust
+        // trace processor's linear memory and runs every sweep there, so a
+        // multi-GB trace loads fully (no truncation). The plan lives in that
+        // worker's memory, so there is no pool fan-out; model/precision changes
+        // reuse the instance and re-sweep. Failure (e.g. >4 GB) throws and
+        // startJob falls back to the JS path.
+        if (input.useWasm && input.wasmUrl) {
+          activeOnProgress = (data) => {
+            if (typeof onProgress !== "function" || !data) return;
+            if (data.phase === "parse") onProgress(data.bytes || 0, data.total || 1);
+            else if (data.phase === "sweep") onProgress(data.completed || 0, data.total || 1);
+          };
+          try {
+            const resp = await request(
+              pool[0],
+              Object.assign(
+                {
+                  type: "runWasm",
+                  traceKey: key,
+                  jobId: input.jobId,
+                  cacheKey: input.cacheKey,
+                  preset: input.preset,
+                  uploadFile: input.uploadFile,
+                  gzip: input.gzip,
+                  fileSize: input.uploadFile ? input.uploadFile.size : 0,
+                  blockSizeOverride: input.uploadOptions && input.uploadOptions.blockSize,
+                  maxEvents: 0, // full load in wasm; JS fallback keeps the cap via uploadOptions
+                  warmupFraction: (input.settings || {}).warmupFraction,
+                  model: input.model,
+                  settings: input.settings,
+                  uploadOptions: input.uploadOptions,
+                  wasmUrl: input.wasmUrl,
+                },
+                urls,
+              ),
+            );
+            pool[0].traceKey = key;
+            if (cancelled) throw new Error("cancelled");
+            return resp.result;
+          } finally {
+            activeOnProgress = null;
+          }
+        }
+
         let analysis = analysisCache.get(key);
         if (!analysis) {
           activeOnProgress = (data) => {
@@ -2993,7 +3041,15 @@
       const blockSize = currentUploadBlockSize();
       const settings = Object.assign(readSettings(blockSize), { computeCeiling: true });
       const maxEvents = UPLOAD_MAX_EVENTS;
-      const cacheKey = `upload:${uploadState.token}|bs=${blockSize}|cap=${maxEvents}|${modelSweepKey(model, settings)}`;
+      // Big traces go through the WASM processor (full load); the JS pool would
+      // truncate them. estimate decompressed size from the (compressed) file.
+      const estimatedBytes = uploadState.file.size * (uploadState.isGzip ? 2.5 : 1);
+      const useWasm =
+        !!runtimeOptions.wasmUrl &&
+        typeof WebAssembly === "object" &&
+        typeof WebAssembly.instantiate === "function" &&
+        estimatedBytes > WASM_MIN_DECOMPRESSED_BYTES;
+      const cacheKey = `upload:${uploadState.token}|bs=${blockSize}|cap=${maxEvents}|wasm=${useWasm ? 1 : 0}|${modelSweepKey(model, settings)}`;
       const jobId = latestJobId + 1;
       latestJobId = jobId;
       if (activeJob) {
@@ -3016,6 +3072,8 @@
           settings,
           uploadFile: uploadState.file,
           gzip: uploadState.isGzip,
+          useWasm,
+          wasmUrl: runtimeOptions.wasmUrl,
           uploadOptions: { blockSize, sourceId: "upload", label: uploadState.fileName, maxEvents },
         },
         (completed, total) => {
@@ -3235,6 +3293,7 @@
     assembleSweep,
     blockTokens,
     buildExecutionPlan,
+    buildTimeSeriesResult,
     cacheBlocksForGiB,
     computeTimeSeries,
     createCacheKey,

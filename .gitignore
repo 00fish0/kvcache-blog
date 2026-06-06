@@ -10,3 +10,6 @@ hugo_stats.json
 # local scratch / large trace data
 playgnd/
 scripts/__pycache__/
+
+# Rust wasm build artifacts (the built asset is committed at assets/wasm/)
+wasm/kvcache-sim/target/

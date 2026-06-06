@@ -6,6 +6,7 @@
 {{ $calculatorScript := resources.Get "js/kv-cache-calculator.js" | minify | fingerprint }}
 {{ $labScript := resources.Get "js/kv-cache-lab.js" | minify | fingerprint }}
 {{ $workerScript := resources.Get "js/kv-cache-lab-worker.js" | minify | fingerprint }}
+{{ $wasmModule := resources.Get "wasm/kvcache-sim.wasm" | fingerprint }}
 
 <section id="kv-cache-lab" class="kv-lab-shell" data-state="loading">
   <div class="kv-lab-grid">
@@ -111,6 +112,7 @@
       workerUrl: "{{ $workerScript.RelPermalink }}",
       calculatorUrl: "{{ $calculatorScript.RelPermalink }}",
       labUrl: "{{ $labScript.RelPermalink }}",
+      wasmUrl: "{{ $wasmModule.RelPermalink }}",
       precomputedUrl: "{{ $precomputedJson.RelPermalink }}"
     }
   );

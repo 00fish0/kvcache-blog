@@ -56,13 +56,24 @@ def block_hashes(token_ids, block_size):
     return ids
 
 
-def iter_records(paths):
+def iter_records(paths, start_ts=None, end_ts=None):
     handles = [sys.stdin] if not paths else [open(p, "r", errors="replace") for p in paths]
     try:
         for handle in handles:
             for line in handle:
                 if "Finish: input_ids_len=" not in line:
                     continue
+                # Filter on request_received_ts first (cheap) before parsing the
+                # potentially huge input_ids list.
+                ts = RECEIVED_TS_RE.search(line)
+                ts_val = float(ts.group(1)) if ts else None
+                if start_ts is not None or end_ts is not None:
+                    if ts_val is None:
+                        continue
+                    if start_ts is not None and ts_val < start_ts:
+                        continue
+                    if end_ts is not None and ts_val >= end_ts:
+                        continue
                 m = INPUT_IDS_RE.search(line)
                 if not m:
                     continue
@@ -70,11 +81,10 @@ def iter_records(paths):
                 if not token_ids:
                     continue
                 rid = RID_RE.search(line)
-                ts = RECEIVED_TS_RE.search(line)
                 comp = COMPLETION_RE.search(line)
                 yield {
                     "rid": rid.group(1) if rid else None,
-                    "ts": float(ts.group(1)) if ts else None,
+                    "ts": ts_val,
                     "input_ids": token_ids,
                     "completion": int(comp.group(1)) if comp else 0,
                 }
@@ -105,8 +115,8 @@ def process_file(task):
     global timestamp sort and tally token counts without re-parsing. The rid is
     the sort tie-breaker, making output deterministic regardless of -j.
     """
-    path, block_size = task
-    return [convert_one(r, block_size) for r in iter_records([path])]
+    path, block_size, start_ts, end_ts = task
+    return [convert_one(r, block_size) for r in iter_records([path], start_ts, end_ts)]
 
 
 def main():
@@ -115,6 +125,8 @@ def main():
     parser.add_argument("--block-size", type=int, default=64, help="tokens per cache block; use the server page size (SGLang default 64)")
     parser.add_argument("--out", default="-", help="output JSONL path, or - for stdout")
     parser.add_argument("--sort", action="store_true", help="sort by request_received_ts (recommended for cache order)")
+    parser.add_argument("--start-ts", type=float, default=None, help="keep only requests with request_received_ts >= this epoch seconds")
+    parser.add_argument("--end-ts", type=float, default=None, help="keep only requests with request_received_ts < this epoch seconds")
     parser.add_argument("-j", "--jobs", type=int, default=32,
                         help="worker processes for parallel file conversion (default 32); "
                              "blake2b block hashing is CPU-bound so processes (not threads) scale it")
@@ -127,10 +139,10 @@ def main():
         jobs = min(jobs, len(args.logs))
         with Pool(processes=jobs) as pool:
             rows = [row for chunk in pool.imap_unordered(
-                        process_file, [(p, args.block_size) for p in args.logs])
+                        process_file, [(p, args.block_size, args.start_ts, args.end_ts) for p in args.logs])
                         for row in chunk]
     else:
-        rows = [convert_one(r, args.block_size) for r in iter_records(args.logs)]
+        rows = [convert_one(r, args.block_size) for r in iter_records(args.logs, args.start_ts, args.end_ts)]
 
     if args.sort:
         rows.sort(key=lambda row: (row[0] is None, row[0], row[1]))
